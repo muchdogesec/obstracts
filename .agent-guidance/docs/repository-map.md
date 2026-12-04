@@ -66,10 +66,12 @@ the evidence-based criticality model.
 
 ## Downstream API consumers
 
-All five products have OpenCTI external-import connectors maintained in the
-upstream `OpenCTI-Platform/connectors` repository. `opencti-deploy` provides
-DOGESEC-oriented local OpenCTI deployment examples. Stixify additionally has
-the `stixify_chrome_extension` client.
+All five products have OpenCTI external-import connectors published in the
+upstream `OpenCTI-Platform/connectors` repository. Agents use the
+`muchdogesec/connectors` fork as the DOGESEC-controlled working mirror for
+inspection, compatibility fixes, and upstream contributions. `opencti-deploy`
+provides DOGESEC-oriented local OpenCTI deployment examples. Stixify
+additionally has the `stixify_chrome_extension` client.
 
 These are production-critical compatibility consumers: they are not services
 inside a product's production Compose stack, but public API changes can break

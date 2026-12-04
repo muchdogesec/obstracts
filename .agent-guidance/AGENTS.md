@@ -54,6 +54,20 @@
   DOGESEC administrator to repair it. Never fall back to another account or the
   local 1Password application.
 
+## Agent Gmail and login documentation
+
+The agent owns the Google Workspace mailbox `ai-codex@dogesec.com`. Use it
+for sign-in messages and email verification codes sent to that address.
+For Google sign-in, use the `Dogesec Codex AI Google` Login item in the
+`Codex` vault through the DOGESEC 1Password broker. Use the approved Chrome
+profile and verify the mailbox identity before reading messages.
+
+When the operator provides a login detail that is missing from this guidance,
+add the non-secret instructions to the canonical agent guidance or the linked
+product guide. Record the service, agent identity, credential item reference,
+and sign-in flow where relevant. Keep credentials and verification codes out
+of documentation.
+
 ## Product accounts
 
 Use the agent-owned `ai-codex@dogesec.com` account at:
@@ -63,6 +77,15 @@ Use the agent-owned `ai-codex@dogesec.com` account at:
 - CTI Butler: `https://app.ctibutler.com`
 - Cyber Threat Exchange (CTX): `https://app.cyberthreatexchange.com`
 - Stixify: `https://app.stixify.com`
+
+The Obstracts account `ai-codex@dogesec.com` has Django staff status.
+Manage and verify that status in [Obstracts Django admin → Users](https://management.obstracts.com/admin/users/customuser/).
+Use the approved Chrome profile and verify the signed-in account before
+operating the staff UI. Obstracts sign-in can send an AuthKit email code
+to the agent mailbox. Retrieve it from the verified agent Gmail session and
+enter it only in the sign-in challenge. For requests through the
+[Obstracts staff API Swagger UI](https://management.obstracts.com/obstracts_api/admin/schema/swagger-ui/),
+generate a user token in the staff UI and treat it as a secret.
 
 Diagnostic API keys created in these accounts may be retained for future tests
 when they remain scoped to the agent identity and are handled as secrets.
@@ -126,7 +149,10 @@ Every public product API has a production OpenCTI connector, and Stixify also
 has a production Chrome extension. Before changing an API route, authentication
 header, pagination shape, response field, object schema, or rate/quota behavior,
 read [the external API consumer matrix](docs/components/external-api-consumers.md)
-and validate every affected consumer contract.
+and inspect the corresponding implementation in the agent-operated
+`muchdogesec/connectors` fork. Record whether the connector is unaffected,
+compatible, or requires a coordinated migration, with test/source evidence.
+Do not merge a public API change without this connector impact result.
 
 The common platform architecture is documented in
 [docs/platform/architecture.md](docs/platform/architecture.md), and the current
