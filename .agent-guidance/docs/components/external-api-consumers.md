@@ -7,10 +7,14 @@ contract changes.
 
 ## OpenCTI connectors
 
-The authoritative connector implementations are in the upstream
-`OpenCTI-Platform/connectors` repository under `external-import/`. The five
+The published connector implementations are in the upstream
+`OpenCTI-Platform/connectors` repository under `external-import/`. Agents use
+the `muchdogesec/connectors` fork as the DOGESEC-controlled working mirror for
+inspection, compatibility fixes, and upstream contributions. Keep that fork
+aligned with upstream and verify its upstream relationship before changing it;
+do not recreate connector implementations in product repositories. The five
 DOGESEC connectors were migrated to the OpenCTI catalog on 2026-11-24. The old
-local `muchdogesec/opencti-connectors` fork is not the authoritative remote.
+`muchdogesec/opencti-connectors` repository is not authoritative.
 `opencti-deploy` contains local deployment examples and operator notes; it is a
 consumer/deployment aid, not the connector source of truth.
 
@@ -51,6 +55,22 @@ or API-key handling can break the extension even when product API tests pass.
 
 ## Compatibility and release gate
 
+Connector impact review is mandatory for every change to a product API. The
+product change must record one of these conclusions with source/test evidence:
+
+- `connector unaffected`: none of the connector's routes, headers, fields,
+  pagination, cursor/state, STIX, error, quota, or authentication contracts
+  change;
+- `connector compatible`: the affected contract changes, but current connector
+  tests and representative requests prove backward compatibility; or
+- `connector migration required`: update and validate the connector through
+  `muchdogesec/connectors`, coordinate its upstream/publication path, and keep
+  the server backward compatible until supported connector versions migrate.
+
+Do not infer `connector unaffected` merely because the connector is absent from
+the product requirements or Compose files. Do not merge a public API change
+without recording one of these outcomes.
+
 For a potentially breaking product API change:
 
 1. Identify every route, header, field, pagination rule, STIX object, and error
@@ -61,7 +81,9 @@ For a potentially breaking product API change:
    in an uncoordinated production release.
 3. Add or update product-side contract tests using representative connector or
    extension requests and responses.
-4. Run the affected connector's tests/build against the candidate product API.
+4. Inspect the current connector in `muchdogesec/connectors`, confirm the fork
+   is aligned with `OpenCTI-Platform/connectors`, and run the affected
+   connector's tests/build against the candidate product API.
    For Stixify, also run the extension lint/build and an end-to-end submission
    and job-polling smoke test against an ephemeral isolated environment.
 5. Release consumers before or with the server change when compatibility cannot

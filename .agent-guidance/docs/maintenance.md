@@ -25,6 +25,9 @@ unavoidable human-only action.
 
 - Monthly: compare default branches for every repository in the product and
   shared-component maps; review material changes since `research/baseline.md`.
+  Confirm `muchdogesec/connectors` remains intentionally aligned with
+  `OpenCTI-Platform/connectors` and review changes to every `dogesec-*`
+  connector against the corresponding product API.
 - On every product release: review the affected product guide and shared
   build/deploy guide before deployment.
 - Quarterly: perform an end-to-end architecture review across all five products,
@@ -35,9 +38,10 @@ unavoidable human-only action.
   replacement dependency, authentication/billing model change, new public
   surface, or production topology change.
 
-For every public API change, inspect the external-consumer matrix and update its
-route/schema evidence. Connector and extension compatibility is a release gate,
-not a documentation follow-up.
+For every public API change, inspect the external-consumer matrix and current
+`muchdogesec/connectors` implementation, then record an unaffected, compatible,
+or migration-required outcome with evidence. Connector and extension
+compatibility is a release gate, not a documentation follow-up.
 
 Updating the review date without inspecting the current code is not a review.
 
