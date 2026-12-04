@@ -169,7 +169,7 @@ CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
 
 CACHES = {
     'default': {
-        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'BACKEND': 'obstracts.cjob.cache.FeedLockCache',
         'LOCATION': CELERY_BROKER_URL,  # Use the appropriate Redis server URL
         'OPTIONS': {
             # 'CLIENT_CLASS': 'django.core.cache.backends.redis.RedisCacheClient',
@@ -278,7 +278,11 @@ DEFAULT_PAGE_SIZE = int(os.getenv("DEFAULT_PAGE_SIZE", 50))
 MAXIMUM_PAGE_SIZE = int(os.getenv("MAX_PAGE_SIZE", DEFAULT_PAGE_SIZE*2))
 
 
+ISOLATE_JOB_QUEUES = os.getenv("ISOLATE_JOB_QUEUES", "false").lower() == "true"
+
 HISTORY4FEED_SETTINGS = {
+    "BACKFILL_QUEUE": "obstracts-reprocess" if ISOLATE_JOB_QUEUES else None,
+    "CANCEL_JOBS_ON_WORKER_READY": False,
     'WAYBACK_SLEEP_SECONDS': int(os.getenv("HISTORY4FEED_WAYBACK_SLEEP_SECONDS", 20)),
     'EARLIEST_SEARCH_DATE': datetime.strptime(os.environ.get("HISTORY4FEED_EARLIEST_SEARCH_DATE", "2024-01-01T00:00:00Z"), "%Y-%m-%dT%H:%M:%SZ"),
     'REQUEST_RETRY_COUNT': int(os.getenv("HISTORY4FEED_REQUEST_RETRY_COUNT", 3)),

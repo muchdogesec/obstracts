@@ -322,18 +322,19 @@ class FeedView(h4f_views.FeedView):
         request_body = request.body
         s = serializers.FeedCreateSerializer(data=request.data)
         s.is_valid(raise_exception=True)
-        h4f_job = self.new_create_job(request)
-        obstracts_feed_data = s.validated_data.get("obstracts_feed", {})
-        job = tasks.create_job_entry(
-            h4f_job,
-            s.validated_data["profile_id"],
-            pdfshift_cookie_settings=obstracts_feed_data.get(
-                "pdfshift_cookie_settings"
-            ),
-            admiralty_source_reliability=obstracts_feed_data.get(
-                "admiralty_source_reliability"
-            ),
-        )
+        with transaction.atomic():
+            h4f_job = self.new_create_job(request)
+            obstracts_feed_data = s.validated_data.get("obstracts_feed", {})
+            job = tasks.create_job_entry(
+                h4f_job,
+                s.validated_data["profile_id"],
+                pdfshift_cookie_settings=obstracts_feed_data.get(
+                    "pdfshift_cookie_settings"
+                ),
+                admiralty_source_reliability=obstracts_feed_data.get(
+                    "admiralty_source_reliability"
+                ),
+            )
         return Response(
             ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
@@ -392,8 +393,9 @@ class FeedView(h4f_views.FeedView):
     def fetch(self, request, *args, **kwargs):
         s = serializers.FetchFeedSerializer(data=request.data)
         s.is_valid(raise_exception=True)
-        h4f_job = self.new_fetch_job(request)
-        job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+        with transaction.atomic():
+            h4f_job = self.new_fetch_job(request)
+            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
         return Response(
             ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
@@ -736,8 +738,9 @@ class PostOnlyView(h4f_views.PostOnlyView):
     def reindex(self, request, *args, **kwargs):
         s = self.get_serializer(data=request.data)
         s.is_valid(raise_exception=True)
-        _, h4f_job = self.new_reindex_post_job(request)
-        job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+        with transaction.atomic():
+            _, h4f_job = self.new_reindex_post_job(request)
+            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
         return Response(
             serializers.ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
@@ -1128,8 +1131,9 @@ class FeedPostView(h4f_views.feed_post_view, PostOnlyView):
         s = serializers.FetchFeedSerializer(data=request.data)
         s.is_valid(raise_exception=True)
 
-        h4f_job = self.new_create_post_job(request, self.kwargs["feed_id"])
-        job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+        with transaction.atomic():
+            h4f_job = self.new_create_post_job(request, self.kwargs["feed_id"])
+            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
         return Response(
             ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
@@ -1140,8 +1144,9 @@ class FeedPostView(h4f_views.feed_post_view, PostOnlyView):
         s.is_valid(raise_exception=True)
         self.only_hidden_posts = s.validated_data["only_hidden_posts"]
 
-        h4f_job = self.new_reindex_feed_job(feed_id)
-        job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+        with transaction.atomic():
+            h4f_job = self.new_reindex_feed_job(feed_id)
+            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
         return Response(
             ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
