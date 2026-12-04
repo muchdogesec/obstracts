@@ -28,7 +28,7 @@ dependencies = [
     "history4feed>=1.2.14",
     "stix2arango>=2.0.2",
     "dogesec-commons[stixifier]>=1.5.3",
-    "txt2stix[llms]>=1.8.5",
+    "txt2stix[llms]>=1.8.6",
     "hyperlink",
     "django>=5.2.1",
     "django-filter>=24.2",
