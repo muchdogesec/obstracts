@@ -172,7 +172,17 @@ class ReprocessSinglePostSerializer(serializers.Serializer):
         help_text="Default true. If false, the extraction process will be run again on the post.",
     )
 
+    reuse_markdown = serializers.BooleanField(
+        write_only=True,
+        required=False,
+        help_text="Retry extraction from saved Markdown or stored full-text HTML without regenerating PDFs.",
+    )
+
     def validate(self, attrs):
+        if attrs.get("reuse_markdown") and attrs["skip_extraction"]:
+            raise serializers.ValidationError(
+                {"reuse_markdown": "Requires skip_extraction=false."}
+            )
         profile_id = attrs.get("profile_id", None)
         if profile_id and attrs["skip_extraction"]:
             raise serializers.ValidationError(
@@ -205,6 +215,14 @@ class ReprocessFeedPostsSerializer(ReprocessSinglePostSerializer):
         help_text="only process posts that have `pubdate` greater than passed value",
     )
 
+    max_posts = serializers.IntegerField(
+        write_only=True,
+        required=False,
+        min_value=1,
+        max_value=100,
+        help_text="Limit the job to this many oldest matching posts. Defaults to 50 when reusing Markdown.",
+    )
+
     def validate(self, attrs):
         if attrs["only_hidden_posts"] and not attrs.get("profile_id", None):
             raise serializers.ValidationError(
@@ -214,6 +232,8 @@ class ReprocessFeedPostsSerializer(ReprocessSinglePostSerializer):
                     ]
                 }
             )
+        if attrs.get("reuse_markdown"):
+            attrs.setdefault("max_posts", 50)
         return super().validate(attrs)
 
 
