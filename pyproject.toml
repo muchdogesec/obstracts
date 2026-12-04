@@ -26,7 +26,7 @@ dependencies = [
     "psycopg2-binary>=2.9.10",
     "redis",
     "history4feed>=1.2.14",
-    "stix2arango>=2.0.1",
+    "stix2arango>=2.0.2",
     "dogesec-commons[stixifier]>=1.5.3",
     "txt2stix[llms]>=1.8.1",
     "hyperlink",
