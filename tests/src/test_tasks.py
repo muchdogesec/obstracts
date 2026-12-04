@@ -1243,3 +1243,50 @@ def test_interrupted_extraction_keeps_published_report(
     assert job.failed_processes == (0 if cancel_during_extraction else 1)
     if cancel_during_extraction:
         assert job.state == models.JobState.CANCELLING
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("markdown_state", ["available", "missing", "no_stored_content"])
+def test_retry_extractions_uses_stored_content_only(
+    obstracts_job_reprocess, fake_stixifier_processor, markdown_state
+):
+    post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
+    job = obstracts_job_reprocess
+    job.extra.update(skip_extraction=False, reuse_markdown=True)
+    job.profile.generate_pdf = True
+    job.profile.save()
+    job.save()
+
+    file = models.File.objects.get(pk=post_id)
+    if markdown_state == "available":
+        file.markdown_file.save("original.md", io.BytesIO(b"Original Markdown"))
+    else:
+        file.markdown_file = "missing-markdown-for-retry.md"
+        file.save(update_fields=["markdown_file"])
+    original_markdown_name = file.markdown_file.name
+    file.post.is_full_text = markdown_state != "no_stored_content"
+    file.post.save(update_fields=["is_full_text"])
+
+    with (
+        patch("obstracts.cjob.tasks.StixifyProcessor", return_value=fake_stixifier_processor),
+        patch("obstracts.server.models.File.create_embedding"),
+        patch("obstracts.cjob.tasks.add_pdf_to_post.delay") as generate_pdf,
+    ):
+        process_post.si(job.id, post_id).delay()
+
+    generate_pdf.assert_not_called()
+    job.refresh_from_db()
+    file.refresh_from_db()
+    if markdown_state == "no_stored_content":
+        assert job.failed_processes == 1
+        fake_stixifier_processor.file2txt.assert_not_called()
+        fake_stixifier_processor.txt2stix.assert_not_called()
+    else:
+        assert job.failed_processes == 0
+        fake_stixifier_processor.txt2stix.assert_called_once_with(None, strict=True)
+        if markdown_state == "available":
+            fake_stixifier_processor.file2txt.assert_not_called()
+            assert fake_stixifier_processor.output_md == "Original Markdown"
+            assert file.markdown_file.name == original_markdown_name
+        else:
+            fake_stixifier_processor.file2txt.assert_called_once()

@@ -283,6 +283,8 @@ class PlainMarkdownRenderer(renderers.BaseRenderer):
 
             * `profile_id`: a valid Profile ID that will be used to reprocess extractions. Note, this will only be used if `skip_extraction` is set to `false`.
             * `skip_extraction`: boolean. Setting to `false` will reprocess the document for new extractions. Setting to `true` will use the existing extractions data file, and simply regenerate the STIX objects (why `profile_id` is not used when this is set to `true`)
+            * `reuse_markdown`: retries extraction from saved Markdown or stored HTML and skips PDF generation. Requires `skip_extraction=false`.
+            * `max_posts`: process at most this many oldest matching posts, up to 100. Defaults to 50 with `reuse_markdown=true`.
             * `only_hidden_posts` boolean. If set to `true` will only consider posts marked as hidden. Generally you want to set this to `true` when you want to process extractions for posts indexed by h4f, but failed before the extraction generation on a previous job (for this use case `skip_extraction` should be set to `false`). Set this to `false` if you want to reprocess posts marked hidden is true AND false.
             """
         ),
@@ -412,18 +414,31 @@ class FeedView(h4f_views.FeedView):
     @decorators.action(methods=["PATCH"], detail=True, url_path="reprocess-posts")
     def reprocess_posts_for_feed(self, request, feed_id=None, **kwargs):
         feed: models.FeedProfile = get_object_or_404(models.FeedProfile, pk=feed_id)
-        posts = models.h4f_models.Post.objects.filter(
-            feed_id=feed.pk, is_full_text=True
-        )
         s = serializers.ReprocessFeedPostsSerializer(data=request.data)
         s.is_valid(raise_exception=True)
+        posts = models.h4f_models.Post.objects.filter(feed_id=feed.pk)
+        if s.validated_data.get("reuse_markdown"):
+            posts = posts.filter(
+                (Q(is_full_text=True) & ~Q(description=""))
+                | Q(obstracts_post__markdown_file__gt=""),
+                deleted_manually=False,
+            )
+        else:
+            posts = posts.filter(is_full_text=True)
         if s.validated_data["only_hidden_posts"]:
             posts = posts.filter(
                 Q(obstracts_post=None) | Q(obstracts_post__processed=False)
             )
         if pubdate_after := s.validated_data.get("pubdate_after"):
             posts = posts.filter(pubdate__gt=pubdate_after)
-        return FeedPostView.reprocess_posts(feed, list(posts), s.validated_data)
+        if max_posts := s.validated_data.get("max_posts"):
+            posts = posts.order_by("pubdate", "pk")[:max_posts]
+        matching_posts = list(posts)
+        if s.validated_data.get("reuse_markdown") and not matching_posts:
+            raise exceptions.ValidationError(
+                {"error": "No matching posts with stored content to retry."}
+            )
+        return FeedPostView.reprocess_posts(feed, matching_posts, s.validated_data)
 
 
 class IntegerFilter(filters.NumberFilter):
@@ -828,6 +843,16 @@ class PostOnlyView(h4f_views.PostOnlyView):
         feed: models.FeedProfile = post.feed
         s = serializers.ReprocessSinglePostSerializer(data=request.data)
         s.is_valid(raise_exception=True)
+        if s.validated_data.get("reuse_markdown"):
+            if post.deleted_manually:
+                raise exceptions.ValidationError(
+                    {"error": "Cannot retry extraction for a manually deleted post"}
+                )
+            post_file = getattr(post, "obstracts_post", None)
+            if not ((post_file and post_file.markdown_file) or (post.is_full_text and post.description)):
+                raise exceptions.ValidationError(
+                    {"error": "No saved Markdown or full-text HTML to retry extraction"}
+                )
         if (
             s.validated_data["skip_extraction"]
             and not post.obstracts_post.txt2stix_data
@@ -1083,6 +1108,8 @@ class PostOnlyView(h4f_views.PostOnlyView):
             * `profile_id`: a valid Profile ID that will be used to reprocess extractions. Note, this will only be used if `skip_extraction` is set to `false`.
             * `skip_extraction`: boolean. Setting to `false` will reprocess the document for new extractions. Setting to `true` will use the existing extractions data file, and simply regenerate the STIX objects (why `profile_id` is not used when this is set to `true`)
 
+            Set `reuse_markdown=true` with `skip_extraction=false` to retry extraction using saved Markdown, or stored full-text HTML when Markdown is unavailable. This does not regenerate a PDF.
+
             As a guide, `skip_extractions=false` is more common and typically used when post content has been indexed, but extractions have not been processed for whatever reason (here the post will be marked as hidden) OR you want to change the profile ID used to perform the extractions
 
             `skip_extractions=true` is used mainly for migrations. For example, when STIX creation logic changes on update, and you want to ensure the STIX objects stored reflect those changes.
@@ -1230,11 +1257,17 @@ class JobView(
         )
         post_id = UUIDFilter(
             label="Filter by Post ID",
-            field_name="history4feed_job__fulltext_jobs__post_id",
+            method="filter_post_id",
         )
         type = ChoiceFilter(
             help_text="Select `type` of job", choices=models.JobType.choices
         )
+
+        def filter_post_id(self, queryset, name, value):
+            return queryset.filter(
+                Q(history4feed_job__fulltext_jobs__post_id=value)
+                | Q(type=models.JobType.REPROCESS_POSTS, extra__posts__contains=[str(value)])
+            ).distinct()
 
         def filter_has_process(self, queryset, name, value):
             q_filter = Q(

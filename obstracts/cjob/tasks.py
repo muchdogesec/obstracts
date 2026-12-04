@@ -690,11 +690,27 @@ def process_post(
             defaults=dict(feed_id=job.feed.id, profile_id=profile.id),
         )
 
-        if profile.generate_pdf and (job.type != models.JobType.REPROCESS_POSTS or not file.pdf_file):
+        is_reprocess = job.type == models.JobType.REPROCESS_POSTS
+        options = job.extra if is_reprocess else {}
+        reuse_markdown = options.get("reuse_markdown", False)
+        if reuse_markdown and post.deleted_manually:
+            raise ValueError("Cannot retry extraction for a manually deleted post")
+        saved_markdown = None
+        if reuse_markdown and file.markdown_file:
+            try:
+                with file.markdown_file.open() as markdown:
+                    saved_markdown = markdown.read().decode()
+            except FileNotFoundError:
+                logging.info("Saved Markdown unavailable for post %s", post_id)
+
+        if reuse_markdown and not saved_markdown and not (post.is_full_text and post.description):
+            raise ValueError("No saved Markdown or full-text HTML to retry extraction")
+
+        if not reuse_markdown and profile.generate_pdf and (not is_reprocess or not file.pdf_file):
             add_pdf_to_post.delay(job_id, post_id)
 
         mode = "html_article"
-        stream = io.BytesIO(post.description.encode())
+        stream = io.BytesIO((post.description or "").encode())
         stream.name = f"post-{post_id}.html"
 
         processor = StixifyProcessor(
@@ -730,12 +746,14 @@ def process_post(
             dict(_obstracts_feed_id=str(job.feed.id), _obstracts_post_id=post_id),
         )
         txt2stix_data = None
-        if job.type == models.JobType.REPROCESS_POSTS and job.extra["skip_extraction"]:
+        if options.get("skip_extraction"):
             if not file.txt2stix_data:
                 raise ValueError("no existing extraction data to use for reprocess with skip_extraction=true")
             with file.markdown_file.open() as markdown:
                 processor.output_md = markdown.read().decode()
             txt2stix_data = Txt2StixData.model_validate(file.txt2stix_data)
+        elif saved_markdown:
+            processor.output_md = saved_markdown
         else:
             with processor.timed_stage("conversion"):
                 processor.file2txt()
@@ -752,7 +770,7 @@ def process_post(
             )
         file.object_values.all().delete()
 
-        if getattr(processor, "md_file", None):
+        if not saved_markdown and getattr(processor, "md_file", None):
             file.markdown_file.save("markdown.md", processor.md_file.open(), save=False)
             models.FileImage.objects.filter(report=file).delete()  # remove old references
 
@@ -766,10 +784,12 @@ def process_post(
             file.create_embedding(include_non_incident=settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT)
 
         file.processed = True
+        file.profile = profile
         file.save(
             update_fields=[
                 "processed",
                 "markdown_file",
+                "profile",
             ]
         )
     except CancelledJob:

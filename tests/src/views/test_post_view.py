@@ -933,3 +933,23 @@ def test_list_posts_does_not_include_topics_or_similar(client, posts_with_cluste
     api_schema["/api/v1/posts/"]["GET"].validate_response(
         Transport.get_st_response(resp)
     )
+
+@pytest.mark.django_db
+def test_retry_extraction_is_in_post_job_history(client, feed_with_posts, stixifier_profile):
+    post = feed_with_posts.feed.posts.first()
+    post.is_full_text = True
+    post.description = "<p>Stored article</p>"
+    post.save(update_fields=["is_full_text", "description"])
+    result = client.patch(
+        f"/api/v1/feeds/{feed_with_posts.feed_id}/posts/{post.id}/reprocess/",
+        data={
+            "profile_id": stixifier_profile.id,
+            "skip_extraction": False,
+            "reuse_markdown": True,
+        },
+        content_type="application/json",
+    )
+    assert result.status_code == 201, result.content
+    jobs = client.get(f"/api/v1/jobs/?post_id={post.id}")
+    assert jobs.status_code == 200, jobs.content
+    assert result.json()["id"] in {job["id"] for job in jobs.json()["jobs"]}

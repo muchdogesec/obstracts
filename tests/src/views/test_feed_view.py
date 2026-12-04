@@ -550,3 +550,26 @@ def test_reprocess_posts__uses_pubdate_after(client, feed_with_posts, stixifier_
         "pubdate_after": "2020-01-02T00:00:00+00:00"
     }
     assert data["profile_id"] == str(stixifier_profile.id)
+
+@pytest.mark.django_db
+def test_retry_extractions_limits_feed_job_to_oldest_matching_posts(
+    client, feed_with_posts, stixifier_profile
+):
+    eligible = feed_with_posts.feed.posts.filter(is_full_text=True, deleted_manually=False)
+    eligible.update(description="<p>Stored article</p>")
+    expected = eligible.order_by("pubdate", "pk").first()
+    response = client.patch(
+        f"/api/v1/feeds/{feed_with_posts.feed_id}/reprocess-posts/",
+        data={
+            "profile_id": stixifier_profile.id,
+            "skip_extraction": False,
+            "reuse_markdown": True,
+            "only_hidden_posts": False,
+            "max_posts": 1,
+        },
+        content_type="application/json",
+    )
+    assert response.status_code == 201, response.content
+    job = models.Job.objects.get(pk=response.json()["id"])
+    assert job.extra["reuse_markdown"] is True
+    assert job.processing_plan == [[str(expected.pk), None]]
