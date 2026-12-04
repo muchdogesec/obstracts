@@ -1111,9 +1111,9 @@ class PostOnlyView(h4f_views.PostOnlyView):
 
             Logically this request:
 
-            * does not change the post content in anyway
-            * will delete all STIX objects specific to this post before reprocessing extractions
-            * if `skip_extraction=false` the data file will also be deleted before reprocessing. This request can also incur AI costs as will go back to AI for extractions, relationship, Attack Flow, etc generation.
+            * leaves the retrieved post content unchanged
+            * prepares a new bundle before replacing the existing STIX objects
+            * when `skip_extraction=false`, regenerates extraction data and may incur AI costs for extractions, relationships, and Attack Flow
             """
         ),
     ),
