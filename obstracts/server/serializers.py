@@ -40,7 +40,10 @@ class ObstractsJobSerializer(serializers.ModelSerializer):
     class Meta:
         model = Job
         # fields = "__all__"
-        exclude = ["feed", "profile", "history4feed_job"]
+        exclude = [
+            "feed", "profile", "history4feed_job", "processing_plan",
+            "next_post_index", "active_post_task_id", "resume_after", "post_recovery_attempts",
+        ]
 
 
 class ProfileIDField(serializers.PrimaryKeyRelatedField):

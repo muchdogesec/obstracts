@@ -181,6 +181,31 @@ def test_fetch(client, feed_with_posts, stixifier_profile, api_schema):
 
 
 @pytest.mark.django_db
+def test_fetch_dispatch_sees_both_job_rows(
+    client, feed_with_posts, stixifier_profile, django_capture_on_commit_callbacks
+):
+    def publish(workflow, **options):
+        job_id = workflow.tasks[0].args[0]
+        job = models.Job.objects.get(pk=job_id)
+        assert job.history4feed_job_id == job_id
+        assert "countdown" not in options
+
+    with (
+        patch("celery.canvas._chain.apply_async", autospec=True, side_effect=publish) as dispatch,
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        response = client.patch(
+            f"/api/v1/feeds/{feed_with_posts.id}/fetch/",
+            data={"profile_id": stixifier_profile.id},
+            content_type="application/json",
+        )
+        assert response.status_code == 201, response.content
+        dispatch.assert_not_called()
+
+    dispatch.assert_called_once()
+
+
+@pytest.mark.django_db
 def test_feed_destroy(client, feed_with_posts, api_schema):
     resp = client.delete(f"/api/v1/feeds/{feed_with_posts.id}/")
     assert resp.status_code == 204, resp.content

@@ -322,18 +322,19 @@ class FeedView(h4f_views.FeedView):
         request_body = request.body
         s = serializers.FeedCreateSerializer(data=request.data)
         s.is_valid(raise_exception=True)
-        h4f_job = self.new_create_job(request)
-        obstracts_feed_data = s.validated_data.get("obstracts_feed", {})
-        job = tasks.create_job_entry(
-            h4f_job,
-            s.validated_data["profile_id"],
-            pdfshift_cookie_settings=obstracts_feed_data.get(
-                "pdfshift_cookie_settings"
-            ),
-            admiralty_source_reliability=obstracts_feed_data.get(
-                "admiralty_source_reliability"
-            ),
-        )
+        with transaction.atomic():
+            h4f_job = self.new_create_job(request)
+            obstracts_feed_data = s.validated_data.get("obstracts_feed", {})
+            job = tasks.create_job_entry(
+                h4f_job,
+                s.validated_data["profile_id"],
+                pdfshift_cookie_settings=obstracts_feed_data.get(
+                    "pdfshift_cookie_settings"
+                ),
+                admiralty_source_reliability=obstracts_feed_data.get(
+                    "admiralty_source_reliability"
+                ),
+            )
         return Response(
             ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
@@ -392,8 +393,9 @@ class FeedView(h4f_views.FeedView):
     def fetch(self, request, *args, **kwargs):
         s = serializers.FetchFeedSerializer(data=request.data)
         s.is_valid(raise_exception=True)
-        h4f_job = self.new_fetch_job(request)
-        job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+        with transaction.atomic():
+            h4f_job = self.new_fetch_job(request)
+            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
         return Response(
             ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
@@ -736,8 +738,9 @@ class PostOnlyView(h4f_views.PostOnlyView):
     def reindex(self, request, *args, **kwargs):
         s = self.get_serializer(data=request.data)
         s.is_valid(raise_exception=True)
-        _, h4f_job = self.new_reindex_post_job(request)
-        job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+        with transaction.atomic():
+            _, h4f_job = self.new_reindex_post_job(request)
+            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
         return Response(
             serializers.ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
@@ -946,45 +949,23 @@ class PostOnlyView(h4f_views.PostOnlyView):
             password=settings.ARANGODB_PASSWORD,
             host_url=settings.ARANGODB_HOST_URL,
         )
-        helper = ArangoDBHelper(settings.VIEW_NAME, None)
-        bind_vars = {
-            "post_id": str(instance.post_id),
-            "@vertex": instance.feed.vertex_collection,
-            "@edge": instance.feed.edge_collection,
-        }
+        PostOnlyView.remove_graph_objects(instance, db_service)
+
+    @staticmethod
+    def remove_graph_objects(instance: models.File, db_service):
+        edge_collection = instance.feed.edge_collection
         query = """
-        LET removed_edges = (
-            FOR de IN @@edge
-            FILTER de._obstracts_post_id == @post_id
-            RETURN [de._key, de.id]
-        )
-
-        LET removed_vertices = (
-            FOR dv IN @@vertex
-            FILTER dv._obstracts_post_id == @post_id
-            RETURN [dv._key, dv.id]
-        )
-        RETURN [removed_vertices, removed_edges]
+        FOR doc IN @@collection
+            FILTER doc._obstracts_post_id == @post_id
+            REMOVE doc IN @@collection
+            RETURN OLD.id
         """
-        removed_vertices, removed_edges = helper.execute_query(
-            query, bind_vars=bind_vars, paginate=False
-        )[0]
-
-        for collection, objects in [
-            (instance.feed.vertex_collection, removed_vertices),
-            (instance.feed.edge_collection, removed_edges),
-        ]:
-            helper.db.collection(collection).delete_many(
-                [dict(_key=x[0]) for x in objects], silent=True
+        for collection in (instance.feed.vertex_collection, edge_collection):
+            ids = db_service.execute_raw_query(
+                query,
+                bind_vars={"post_id": str(instance.post_id), "@collection": collection},
             )
-            db_service.update_is_latest_several_chunked(
-                [x[1] for x in objects],
-                collection,
-                collection.removesuffix("_vertex_collection").removesuffix(
-                    "_edge_collection"
-                )
-                + "_edge_collection",
-            )
+            db_service.update_is_latest_several_chunked(ids, collection, edge_collection)
 
     def get_post_objects(self, post_id):
         post_file: models.File = self.get_obstracts_file()
@@ -1108,9 +1089,9 @@ class PostOnlyView(h4f_views.PostOnlyView):
 
             Logically this request:
 
-            * does not change the post content in anyway
-            * will delete all STIX objects specific to this post before reprocessing extractions
-            * if `skip_extraction=false` the data file will also be deleted before reprocessing. This request can also incur AI costs as will go back to AI for extractions, relationship, Attack Flow, etc generation.
+            * leaves the retrieved post content unchanged
+            * prepares a new bundle before replacing the existing STIX objects
+            * when `skip_extraction=false`, regenerates extraction data and may incur AI costs for extractions, relationships, and Attack Flow
             """
         ),
     ),
@@ -1128,8 +1109,9 @@ class FeedPostView(h4f_views.feed_post_view, PostOnlyView):
         s = serializers.FetchFeedSerializer(data=request.data)
         s.is_valid(raise_exception=True)
 
-        h4f_job = self.new_create_post_job(request, self.kwargs["feed_id"])
-        job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+        with transaction.atomic():
+            h4f_job = self.new_create_post_job(request, self.kwargs["feed_id"])
+            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
         return Response(
             ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )
@@ -1140,8 +1122,9 @@ class FeedPostView(h4f_views.feed_post_view, PostOnlyView):
         s.is_valid(raise_exception=True)
         self.only_hidden_posts = s.validated_data["only_hidden_posts"]
 
-        h4f_job = self.new_reindex_feed_job(feed_id)
-        job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+        with transaction.atomic():
+            h4f_job = self.new_reindex_feed_job(feed_id)
+            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
         return Response(
             ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )

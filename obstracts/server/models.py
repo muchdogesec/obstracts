@@ -251,14 +251,21 @@ def start_job(sender, instance: h4f_models.Job, **kwargs):
     if job.state != JobState.RETRIEVING:
         return
 
+    job.has_h4f_failures = instance.has_failures
+    changed_fields = ["has_h4f_failures"]
     if instance.state == H4FState.SUCCESS:
-        tasks.start_processing.delay(instance.id)
+        job.resume_after = timezone.now() + tasks.DISPATCH_RECOVERY_DELAY
+        changed_fields.append("resume_after")
+    job.save(update_fields=changed_fields)
     if instance.state == H4FState.FAILED:
         job.update_state(JobState.RETRIEVE_FAILED)
-    if instance.is_cancelled():
-        job.cancel()
-    job.has_h4f_failures = instance.has_failures
-    job.save()
+    elif instance.state == H4FState.SUCCESS:
+        queue = tasks.job_queue(JobType.FEED_INDEX, instance.extra_data)
+        transaction.on_commit(
+            lambda: tasks.start_processing.apply_async((instance.id,), queue=queue),
+            using=instance._state.db,
+        )
+
 
 
 class File(models.Model):
@@ -488,13 +495,19 @@ class Job(models.Model):
     )
     extra = models.JSONField(default=None, null=True)
     errors = ArrayField(base_field=models.CharField(max_length=1024), default=list)
+    processing_plan = models.JSONField(null=True, editable=False)
+    next_post_index = models.PositiveIntegerField(default=0, editable=False)
+    post_recovery_attempts = models.PositiveSmallIntegerField(default=0, editable=False)
+    active_post_task_id = models.CharField(max_length=255, null=True, editable=False)
+    resume_after = models.DateTimeField(null=True, editable=False, db_index=True)
     completion_time = models.DateTimeField(default=None, null=True)
     has_h4f_failures = models.BooleanField(default=False)
 
     def is_cancelled(self):
-        obj = Job.objects.get(pk=self.pk)
+        obj = Job.objects.only("state", "history4feed_job").get(pk=self.pk)
         if obj.history4feed_job and obj.history4feed_job.is_cancelled():
             self.cancel()
+            return True
         return obj.state in [JobState.CANCELLED, JobState.CANCELLING]
 
     def cancel(self):

@@ -6,12 +6,22 @@ from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
 from obstracts.cjob.tasks import (
     add_pdf_to_post,
     build_topic_clusters,
+    claim_post,
     create_pdf_reindex_job,
+    create_reprocessing_job,
     download_pdf,
+    extraction_chain,
+    extraction_lock_owner,
+    get_lock_id,
+    job_completed_with_error,
+    queue_lock,
+    renew_extraction_lock,
+    record_post_result,
+    recover_stalled_extraction_jobs,
     ProcessPostRequest,
     process_post,
+    process_post_batch,
     process_post_hard_timeout,
-    process_posts_from_index,
     run_topic_clusters_job,
     run_topic_embeddings_job,
     start_processing,
@@ -45,7 +55,8 @@ def test_wait_in_queue_already_cancelled(obstracts_job):
     ):
         result = wait_in_queue.si(obstracts_job.id).delay()
         obstracts_job.refresh_from_db()
-        assert result.get() == False, obstracts_job.errors
+        assert result.get() is False, obstracts_job.errors
+        assert obstracts_job.state == models.JobState.CANCELLED
         mock_queue_lock.assert_not_called()
 
 
@@ -68,17 +79,21 @@ def test_wait_in_queue_retries_until_queue_no_longer_locked(obstracts_job):
 @pytest.mark.django_db
 def test_start_processing(obstracts_job):
     obstracts_job.update_state(models.JobState.PROCESSING)
-    post_ids = []
     for post in obstracts_job.feed.feed.posts.all():
         h4f_models.FulltextJob.objects.create(
             post_id=post.id,
             job_id=obstracts_job.id,
             status=h4f_models.FullTextState.RETRIEVED,
         )
-        post_ids.append(str(post.id))
+    post_ids = [
+        str(post_id)
+        for post_id in h4f_models.FulltextJob.objects.filter(
+            job_id=obstracts_job.id
+        ).order_by("pk").values_list("post_id", flat=True)
+    ]
 
     with (
-        patch("obstracts.cjob.tasks.wait_in_queue.run") as mock_wait_in_queue,
+        patch("obstracts.cjob.tasks.wait_in_queue.run", return_value=True) as mock_wait_in_queue,
         patch("obstracts.cjob.tasks.process_post.run") as mock_process_post,
         patch(
             "obstracts.cjob.tasks.job_completed_with_error.run"
@@ -93,15 +108,101 @@ def test_start_processing(obstracts_job):
                     job_id=obstracts_job.id,
                     post_id=post_id,
                     profile_id=None,
-                    post_ids=post_ids,
                     post_index=index,
-                    profile_ids=[None] * len(post_ids),
                 )
                 for index, post_id in enumerate(post_ids)
             ],
-            any_order=True,
         )
-        mock_job_completed_with_error.assert_called_once_with(job_id=obstracts_job.id)
+        mock_job_completed_with_error.assert_called_once_with(
+            job_id=obstracts_job.id, require_complete=True
+        )
+    obstracts_job.refresh_from_db()
+    assert obstracts_job.processing_plan == [[post_id, None] for post_id in post_ids]
+
+
+@pytest.mark.django_db
+def test_process_post_batch_only_schedules_current_batch(obstracts_job):
+    obstracts_job.update_state(models.JobState.PROCESSING)
+    obstracts_job.processing_plan = [[str(index), None] for index in range(5)]
+    obstracts_job.save(update_fields=["processing_plan"])
+
+    with (
+        patch("obstracts.cjob.tasks.POST_BATCH_SIZE", 2),
+        patch.object(process_post_batch, "replace") as replace,
+    ):
+        process_post_batch.run(True, obstracts_job.id, 2)
+        first_chain = replace.call_args.args[0]
+        assert [
+            signature.kwargs["post_id"] for signature in first_chain.tasks[:-1]
+        ] == ["2", "3"]
+        assert all("post_ids" not in signature.kwargs for signature in first_chain.tasks)
+        assert first_chain.tasks[-1].task == process_post_batch.name
+        assert first_chain.tasks[-1].args == (True, obstracts_job.id, 4)
+
+        process_post_batch.run(True, obstracts_job.id, 4)
+        last_chain = replace.call_args.args[0]
+        assert last_chain.tasks[0].kwargs["post_id"] == "4"
+        assert last_chain.tasks[-1].task.endswith(".job_completed_with_error")
+
+
+@pytest.mark.django_db
+def test_reprocess_job_persists_plan_before_publishing(
+    feed_with_posts, stixifier_profile, django_capture_on_commit_callbacks
+):
+    post = feed_with_posts.feed.posts.first()
+    options = {"profile_id": stixifier_profile.id, "skip_extraction": False}
+
+    with patch("obstracts.cjob.tasks.extraction_chain") as build_chain:
+        with django_capture_on_commit_callbacks(execute=True):
+            job = create_reprocessing_job(feed_with_posts, [post], options)
+            job.refresh_from_db()
+            assert job.processing_plan == [[str(post.id), None]]
+            assert str(job.profile_id) == str(stixifier_profile.id)
+            build_chain.assert_not_called()
+
+        build_chain.assert_called_once_with(job.id, models.JobType.REPROCESS_POSTS)
+        build_chain.return_value.apply_async.assert_called_once_with()
+
+
+@pytest.mark.django_db
+def test_extraction_refresh_and_completion_pass_the_owner(obstracts_job):
+    with patch("obstracts.cjob.tasks.cache") as cache:
+        assert queue_lock(obstracts_job)
+        assert renew_extraction_lock(obstracts_job)
+        job_completed_with_error.run(obstracts_job.id)
+        cache.add.assert_called_once_with(
+            get_lock_id(obstracts_job), extraction_lock_owner(obstracts_job), timeout=ANY
+        )
+        assert cache.change_lock.call_args_list == [
+            call(get_lock_id(obstracts_job), extraction_lock_owner(obstracts_job), timeout=ANY),
+            call(get_lock_id(obstracts_job), extraction_lock_owner(obstracts_job)),
+        ]
+
+
+@pytest.mark.django_db
+def test_unadmitted_batch_does_not_schedule_posts(obstracts_job):
+    obstracts_job.update_state(models.JobState.PROCESSING)
+    with patch.object(process_post_batch, "replace") as replace:
+        process_post_batch.run(False, obstracts_job.id)
+    replace.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_hard_timeout_resumes_persisted_plan(obstracts_job):
+    obstracts_job.update_state(models.JobState.PROCESSING)
+    obstracts_job.next_post_index = 3
+    obstracts_job.save(update_fields=["next_post_index"])
+    assert claim_post(obstracts_job.id, 3, "failed-task-id")
+
+    with patch.object(process_post_batch, "apply_async") as resume:
+        for _ in range(2):
+            process_post_hard_timeout.run(
+                obstracts_job.id, "failed-post-id", 120, "failed-task-id", post_index=3
+            )
+    resume.assert_called_once_with((True, str(obstracts_job.id), 4), queue=None)
+    obstracts_job.refresh_from_db()
+    assert obstracts_job.failed_processes == 1
+    assert obstracts_job.next_post_index == 4
 
 
 @pytest.mark.django_db
@@ -122,9 +223,8 @@ def test_process_post_job__fails(obstracts_job):
     obstracts_job.save()
     post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
     with (
-        patch(
-            "obstracts.cjob.tasks.StixifyProcessor", side_effect=ValueError
-        ) as mock_stixify_processor_cls,
+        patch("obstracts.cjob.tasks.add_pdf_to_post.delay"),
+        patch("obstracts.cjob.tasks.StixifyProcessor", side_effect=ValueError),
     ):
         process_post.si(obstracts_job.id, post_id).delay()
         obstracts_job.refresh_from_db()
@@ -147,8 +247,11 @@ def test_process_post_job__soft_time_limit_exceeded(obstracts_job):
     obstracts_job.save()
     post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
 
-    with patch(
-        "obstracts.cjob.tasks.StixifyProcessor", side_effect=SoftTimeLimitExceeded()
+    with (
+        patch("obstracts.cjob.tasks.add_pdf_to_post.delay"),
+        patch(
+            "obstracts.cjob.tasks.StixifyProcessor", side_effect=SoftTimeLimitExceeded()
+        ),
     ):
         process_post.si(obstracts_job.id, post_id).delay()
         obstracts_job.refresh_from_db()
@@ -170,8 +273,11 @@ def test_process_post_job__time_limit_exceeded(obstracts_job):
     obstracts_job.save()
     post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
 
-    with patch(
-        "obstracts.cjob.tasks.StixifyProcessor", side_effect=TimeLimitExceeded()
+    with (
+        patch("obstracts.cjob.tasks.add_pdf_to_post.delay"),
+        patch(
+            "obstracts.cjob.tasks.StixifyProcessor", side_effect=TimeLimitExceeded()
+        ),
     ):
         process_post.si(obstracts_job.id, post_id).delay()
         obstracts_job.refresh_from_db()
@@ -203,6 +309,7 @@ def test_process_post_hard_timeout_finishes_job(obstracts_job):
 def test_process_post_request_schedules_hard_timeout_handler():
     request = object.__new__(ProcessPostRequest)
     request.id = "failed-task-id"
+    request._delivery_info = {"routing_key": "obstracts-reprocess"}
     request._kwargs = {
         "job_id": "job-id",
         "post_id": "post-id",
@@ -215,20 +322,23 @@ def test_process_post_request_schedules_hard_timeout_handler():
     with (
         patch("celery.worker.request.Request.on_timeout") as mock_on_timeout,
         patch(
-            "obstracts.cjob.tasks.process_post_hard_timeout.delay"
+            "obstracts.cjob.tasks.process_post_hard_timeout.apply_async"
         ) as mock_hard_timeout,
     ):
         request.on_timeout(soft=False, timeout=120)
 
     mock_on_timeout.assert_called_once_with(False, 120)
     mock_hard_timeout.assert_called_once_with(
-        job_id="job-id",
-        post_id="post-id",
-        timeout=120,
-        failed_task_id="failed-task-id",
-        post_ids=["post-id", "next-post-id"],
-        post_index=0,
-        profile_ids=[None, None],
+        kwargs={
+            "job_id": "job-id",
+            "post_id": "post-id",
+            "timeout": 120,
+            "failed_task_id": "failed-task-id",
+            "post_ids": ["post-id", "next-post-id"],
+            "post_index": 0,
+            "profile_ids": [None, None],
+        },
+        queue="obstracts-reprocess",
     )
 
 
@@ -323,8 +433,8 @@ def test_process_post_job(obstracts_job, fake_stixifier_processor):
         patch("obstracts.server.models.File.create_embedding") as mock_create_embedding,
         patch("obstracts.cjob.tasks.download_pdf") as mock_download_pdf,
         patch.object(
-            PostOnlyView, "remove_report_objects"
-        ) as mock_remove_report_objects,
+            PostOnlyView, "remove_graph_objects"
+        ) as mock_remove_graph_objects,
     ):
         mock_download_pdf.return_value = b"this is a pdf"
         mock_stixify_processor_cls.return_value = fake_stixifier_processor
@@ -332,9 +442,10 @@ def test_process_post_job(obstracts_job, fake_stixifier_processor):
         obstracts_job.refresh_from_db()
         file = models.File.objects.get(pk=post_id)
         mock_add_pdf_to_post.assert_called_once_with(str(obstracts_job.id), post_id)
-        mock_remove_report_objects.assert_called_once_with(
-            file
-        )  # assert report/post objects removed
+        callback = fake_stixifier_processor.upload_to_arango.call_args.kwargs["before_upload"]
+        storage = MagicMock()
+        callback(storage)
+        mock_remove_graph_objects.assert_called_once_with(file, storage)
         assert file.profile == obstracts_job.profile
         assert file.feed == obstracts_job.feed
         mock_stixify_processor_cls.assert_called_once()
@@ -514,7 +625,8 @@ def test_reprocess_post__skip_extraction__generates_md(
         mock_stixify_processor_cls.return_value = fake_stixifier_processor
         process_post.si(obstracts_job_reprocess.id, post_id).delay()
         obstracts_job_reprocess.refresh_from_db()
-        fake_stixifier_processor.process.assert_called_once()
+        fake_stixifier_processor.file2txt.assert_called_once()
+        fake_stixifier_processor.upload_to_arango.assert_called_once()
         mock_create_embedding.assert_called_once_with(include_non_incident=False)
         assert obstracts_job_reprocess.failed_processes == 0
 
@@ -575,9 +687,35 @@ def test_add_pdf_to_post__failure(obstracts_job):
         assert len(obstracts_job.errors) == 1
 
 
-def test_download_pdf():
-    result = download_pdf("https://one.one.one.one/faq/", is_demo=True)
-    assert tuple(result[:4]) == (0x25, 0x50, 0x44, 0x46)
+def test_download_pdf_sets_http_timeouts():
+    with patch("obstracts.cjob.tasks.requests.post") as request:
+        request.return_value.content = b"%PDF"
+        assert download_pdf("https://example.test/post", is_demo=True) == b"%PDF"
+        assert request.call_args.kwargs["timeout"] == (5, 45)
+        assert request.call_args.kwargs["json"]["timeout"] == 30
+        assert request.call_args.kwargs["json"]["sandbox"] is True
+        request.return_value.raise_for_status.assert_called_once_with()
+
+
+@pytest.mark.django_db
+def test_late_pdf_failure_preserves_extraction_progress(obstracts_job):
+    def fail_after_extraction(*args, **kwargs):
+        models.Job.objects.filter(pk=obstracts_job.pk).update(
+            state=models.JobState.PROCESSED,
+            processed_items=3,
+            errors=["extraction warning"],
+        )
+        raise TimeoutError("PDF response timed out")
+
+    with patch("obstracts.cjob.tasks.download_pdf", side_effect=fail_after_extraction):
+        add_pdf_to_post(obstracts_job.id, "72e1ad04-8ce9-413d-b620-fe7c75dc0a39")
+
+    obstracts_job.refresh_from_db()
+    assert obstracts_job.state == models.JobState.PROCESSED
+    assert obstracts_job.processed_items == 3
+    assert obstracts_job.failed_processes == 0
+    assert obstracts_job.errors[0] == "extraction warning"
+    assert obstracts_job.errors[1].endswith("PDF response timed out")
 
 
 @pytest.fixture
@@ -905,3 +1043,203 @@ def test_build_topic_clusters_wrapper_passes_force():
     with patch("obstracts.cjob.tasks.run_topic_clusters_job") as mock_runner:
         build_topic_clusters.run(job.id, force=True)
     mock_runner.assert_called_once_with(job.id, force=True)
+
+
+
+@pytest.mark.parametrize("enabled, expected_queue", [(True, "obstracts-reprocess"), (False, None)])
+def test_reprocess_admission_and_dispatch_use_the_same_queue(settings, enabled, expected_queue):
+    settings.ISOLATE_JOB_QUEUES = enabled
+    workflow = extraction_chain(uuid.uuid4(), models.JobType.REPROCESS_POSTS)
+    assert [task.options["queue"] for task in workflow.tasks] == [expected_queue, expected_queue]
+    live = extraction_chain(uuid.uuid4(), models.JobType.FEED_INDEX)
+    assert all(task.options["queue"] is None for task in live.tasks)
+    backfill = extraction_chain(
+        uuid.uuid4(),
+        models.JobType.FEED_INDEX,
+        retrieval_metadata={"worker_queue": "obstracts-reprocess"},
+    )
+    assert [task.options["queue"] for task in backfill.tasks] == [expected_queue, expected_queue]
+
+
+
+@pytest.mark.django_db
+def test_retrieval_handoff_waits_for_commit_and_keeps_backfill_queue(
+    obstracts_job, settings, django_capture_on_commit_callbacks
+):
+    settings.ISOLATE_JOB_QUEUES = True
+    retrieval = obstracts_job.history4feed_job
+    retrieval.extra_data = {"worker_queue": "obstracts-reprocess"}
+    retrieval.save(update_fields=["extra_data"])
+
+    with patch.object(start_processing, "apply_async") as publish:
+        with django_capture_on_commit_callbacks(execute=True):
+            retrieval.update_state(h4f_models.JobState.SUCCESS)
+            publish.assert_not_called()
+        publish.assert_called_once_with((retrieval.id,), queue="obstracts-reprocess")
+
+
+
+@pytest.mark.django_db
+def test_post_claim_advances_once_and_rejects_duplicate_deliveries(obstracts_job):
+    job_id = obstracts_job.id
+    obstracts_job.update_state(models.JobState.PROCESSING)
+    assert claim_post(job_id, 0, "original")
+    assert not claim_post(job_id, 0, "duplicate")
+    assert not claim_post(job_id, 1, "early")
+    assert record_post_result(job_id, processed=1, claim=(0, "original"))
+    assert not record_post_result(job_id, processed=1, claim=(0, "original"))
+    assert not claim_post(job_id, 0, "duplicate")
+    assert claim_post(job_id, 1, "next")
+    obstracts_job.refresh_from_db()
+    assert obstracts_job.next_post_index == 1
+    assert obstracts_job.processed_items == 1
+
+
+@pytest.mark.django_db
+def test_recovery_fences_expired_attempt_and_republishes_checkpoint(
+    obstracts_job, django_capture_on_commit_callbacks
+):
+    from datetime import timedelta
+    from django.utils import timezone
+
+    job_id = obstracts_job.id
+    obstracts_job.update_state(models.JobState.PROCESSING)
+    obstracts_job.processing_plan = [["post-id", None]]
+    obstracts_job.save(update_fields=["processing_plan"])
+    assert claim_post(job_id, 0, "lost-worker")
+
+    with patch.object(process_post_batch, "apply_async") as publish:
+        recover_stalled_extraction_jobs.run()
+        publish.assert_not_called()
+
+        obstracts_job.resume_after = timezone.now() - timedelta(seconds=1)
+        obstracts_job.save(update_fields=["resume_after"])
+        with django_capture_on_commit_callbacks(execute=True):
+            recover_stalled_extraction_jobs.run()
+            publish.assert_not_called()
+        publish.assert_called_once_with((True, str(job_id), 0), queue=None)
+
+    assert claim_post(job_id, 0, "replacement-worker")
+    assert not record_post_result(job_id, processed=1, claim=(0, "lost-worker"))
+    assert record_post_result(job_id, processed=1, claim=(0, "replacement-worker"))
+
+
+@pytest.mark.django_db
+def test_recovery_republishes_admission_after_lost_dispatch(
+    obstracts_job, django_capture_on_commit_callbacks
+):
+    from datetime import timedelta
+    from django.utils import timezone
+
+    obstracts_job.processing_plan = [["post-id", None]]
+    obstracts_job.resume_after = timezone.now() - timedelta(seconds=1)
+    obstracts_job.save(update_fields=["processing_plan", "resume_after"])
+
+    with patch("obstracts.cjob.tasks.extraction_chain") as workflow:
+        with django_capture_on_commit_callbacks(execute=True):
+            recover_stalled_extraction_jobs.run()
+            workflow.return_value.apply_async.assert_not_called()
+
+    workflow.assert_called_once_with(
+        uuid.UUID(str(obstracts_job.id)),
+        models.JobType.FEED_INDEX,
+        retrieval_metadata=obstracts_job.history4feed_job.extra_data,
+    )
+    workflow.return_value.apply_async.assert_called_once_with()
+
+
+@pytest.mark.django_db
+def test_recovery_skips_post_after_repeated_worker_loss(
+    obstracts_job, django_capture_on_commit_callbacks
+):
+    from datetime import timedelta
+    from django.utils import timezone
+
+    job_id = obstracts_job.id
+    obstracts_job.update_state(models.JobState.PROCESSING)
+    obstracts_job.processing_plan = [["unstable-post", None], ["next-post", None]]
+    obstracts_job.save(update_fields=["processing_plan"])
+
+    with patch.object(process_post_batch, "apply_async") as publish:
+        for attempt in range(3):
+            assert claim_post(job_id, 0, f"worker-{attempt}")
+            obstracts_job.resume_after = timezone.now() - timedelta(seconds=1)
+            obstracts_job.save(update_fields=["resume_after"])
+            with django_capture_on_commit_callbacks(execute=True):
+                recover_stalled_extraction_jobs.run()
+
+    assert publish.call_args_list == [
+        call((True, str(job_id), 0), queue=None),
+        call((True, str(job_id), 0), queue=None),
+        call((True, str(job_id), 1), queue=None),
+    ]
+    obstracts_job.refresh_from_db()
+    assert obstracts_job.next_post_index == 1
+    assert obstracts_job.post_recovery_attempts == 0
+    assert obstracts_job.failed_processes == 1
+    assert obstracts_job.errors == ["post at index 0 repeatedly lost its worker"]
+
+
+
+@pytest.mark.django_db
+def test_recovery_republishes_lost_handoff_before_extraction_plan(
+    obstracts_job, django_capture_on_commit_callbacks
+):
+    from datetime import timedelta
+    from django.utils import timezone
+
+    retrieval = obstracts_job.history4feed_job
+    with patch.object(start_processing, "apply_async") as publish:
+        with django_capture_on_commit_callbacks(execute=True):
+            retrieval.update_state(h4f_models.JobState.SUCCESS)
+        publish.assert_called_once_with((retrieval.id,), queue=None)
+        obstracts_job.refresh_from_db()
+        assert obstracts_job.resume_after > timezone.now()
+        assert obstracts_job.processing_plan is None
+
+        publish.reset_mock()
+        models.Job.objects.filter(pk=obstracts_job.pk).update(
+            resume_after=timezone.now() - timedelta(seconds=1)
+        )
+        with django_capture_on_commit_callbacks(execute=True):
+            recover_stalled_extraction_jobs.run()
+            publish.assert_not_called()
+        publish.assert_called_once_with((str(obstracts_job.id),), queue=None)
+
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("cancel_during_extraction", [False, True])
+def test_interrupted_extraction_keeps_published_report(
+    obstracts_job_reprocess, fake_stixifier_processor, cancel_during_extraction
+):
+    post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
+    job = obstracts_job_reprocess
+    job.extra["skip_extraction"] = False
+    job.profile.generate_pdf = False
+    job.profile.save()
+    job.save()
+    models.File.objects.filter(pk=post_id).update(processed=True)
+
+    def interrupt_extraction(_data, *, strict):
+        assert strict is True
+        if cancel_during_extraction:
+            job.cancel()
+            return fake_stixifier_processor.bundler
+        raise RuntimeError("provider unavailable")
+
+    fake_stixifier_processor.txt2stix.side_effect = interrupt_extraction
+
+    with (
+        patch("obstracts.cjob.tasks.StixifyProcessor", return_value=fake_stixifier_processor),
+        patch("obstracts.server.views.PostOnlyView.remove_graph_objects") as remove,
+    ):
+        process_post.si(job.id, post_id).delay()
+
+    remove.assert_not_called()
+    fake_stixifier_processor.upload_to_arango.assert_not_called()
+    assert models.File.objects.get(pk=post_id).processed
+    job.refresh_from_db()
+    assert job.failed_processes == (0 if cancel_during_extraction else 1)
+    if cancel_during_extraction:
+        assert job.state == models.JobState.CANCELLING
