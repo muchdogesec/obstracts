@@ -433,8 +433,8 @@ def test_process_post_job(obstracts_job, fake_stixifier_processor):
         patch("obstracts.server.models.File.create_embedding") as mock_create_embedding,
         patch("obstracts.cjob.tasks.download_pdf") as mock_download_pdf,
         patch.object(
-            PostOnlyView, "remove_report_objects"
-        ) as mock_remove_report_objects,
+            PostOnlyView, "remove_graph_objects"
+        ) as mock_remove_graph_objects,
     ):
         mock_download_pdf.return_value = b"this is a pdf"
         mock_stixify_processor_cls.return_value = fake_stixifier_processor
@@ -442,9 +442,10 @@ def test_process_post_job(obstracts_job, fake_stixifier_processor):
         obstracts_job.refresh_from_db()
         file = models.File.objects.get(pk=post_id)
         mock_add_pdf_to_post.assert_called_once_with(str(obstracts_job.id), post_id)
-        mock_remove_report_objects.assert_called_once_with(
-            file
-        )  # assert report/post objects removed
+        callback = fake_stixifier_processor.upload_to_arango.call_args.kwargs["before_upload"]
+        storage = MagicMock()
+        callback(storage)
+        mock_remove_graph_objects.assert_called_once_with(file, storage)
         assert file.profile == obstracts_job.profile
         assert file.feed == obstracts_job.feed
         mock_stixify_processor_cls.assert_called_once()
@@ -1231,7 +1232,7 @@ def test_interrupted_extraction_keeps_published_report(
 
     with (
         patch("obstracts.cjob.tasks.StixifyProcessor", return_value=fake_stixifier_processor),
-        patch("obstracts.server.views.PostOnlyView.remove_report_objects") as remove,
+        patch("obstracts.server.views.PostOnlyView.remove_graph_objects") as remove,
     ):
         process_post.si(job.id, post_id).delay()
 

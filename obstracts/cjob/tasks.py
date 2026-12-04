@@ -747,10 +747,10 @@ def process_post(
         if job.is_cancelled():
             raise CancelledJob()
         with processor.timed_stage("graph_upload"):
-            if file.processed:
-                models.File.objects.filter(pk=file.pk).update(processed=False)
-            PostOnlyView.remove_report_objects(file)
-            processor.upload_to_arango()
+            processor.upload_to_arango(
+                before_upload=partial(PostOnlyView.remove_graph_objects, file),
+            )
+        file.object_values.all().delete()
 
         if getattr(processor, "md_file", None):
             file.markdown_file.save("markdown.md", processor.md_file.open(), save=False)

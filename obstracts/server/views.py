@@ -949,45 +949,23 @@ class PostOnlyView(h4f_views.PostOnlyView):
             password=settings.ARANGODB_PASSWORD,
             host_url=settings.ARANGODB_HOST_URL,
         )
-        helper = ArangoDBHelper(settings.VIEW_NAME, None)
-        bind_vars = {
-            "post_id": str(instance.post_id),
-            "@vertex": instance.feed.vertex_collection,
-            "@edge": instance.feed.edge_collection,
-        }
+        PostOnlyView.remove_graph_objects(instance, db_service)
+
+    @staticmethod
+    def remove_graph_objects(instance: models.File, db_service):
+        edge_collection = instance.feed.edge_collection
         query = """
-        LET removed_edges = (
-            FOR de IN @@edge
-            FILTER de._obstracts_post_id == @post_id
-            RETURN [de._key, de.id]
-        )
-
-        LET removed_vertices = (
-            FOR dv IN @@vertex
-            FILTER dv._obstracts_post_id == @post_id
-            RETURN [dv._key, dv.id]
-        )
-        RETURN [removed_vertices, removed_edges]
+        FOR doc IN @@collection
+            FILTER doc._obstracts_post_id == @post_id
+            REMOVE doc IN @@collection
+            RETURN OLD.id
         """
-        removed_vertices, removed_edges = helper.execute_query(
-            query, bind_vars=bind_vars, paginate=False
-        )[0]
-
-        for collection, objects in [
-            (instance.feed.vertex_collection, removed_vertices),
-            (instance.feed.edge_collection, removed_edges),
-        ]:
-            helper.db.collection(collection).delete_many(
-                [dict(_key=x[0]) for x in objects], silent=True
+        for collection in (instance.feed.vertex_collection, edge_collection):
+            ids = db_service.execute_raw_query(
+                query,
+                bind_vars={"post_id": str(instance.post_id), "@collection": collection},
             )
-            db_service.update_is_latest_several_chunked(
-                [x[1] for x in objects],
-                collection,
-                collection.removesuffix("_vertex_collection").removesuffix(
-                    "_edge_collection"
-                )
-                + "_edge_collection",
-            )
+            db_service.update_is_latest_several_chunked(ids, collection, edge_collection)
 
     def get_post_objects(self, post_id):
         post_file: models.File = self.get_obstracts_file()
