@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 from django.conf import settings
+from django.core.management import call_command
 import pytest
 from obstracts.server import models
 from obstracts.server.models import JobState
@@ -324,3 +325,32 @@ def test_update_state_behavior(
         assert obstracts_job.completion_time is not None
     else:
         assert obstracts_job.completion_time is None
+
+
+@pytest.mark.django_db
+def test_post_graph_indexes_provision_and_repair_existing_feed(feed_with_posts):
+    feed = feed_with_posts
+    database = ArangoDBHelper(None, None).db
+    collection_names = (feed.vertex_collection, feed.edge_collection)
+
+    def post_indexes(name):
+        return [
+            index for index in database.collection(name).indexes()
+            if index["fields"] == ["_obstracts_post_id"]
+        ]
+
+    for name in collection_names:
+        index, = post_indexes(name)
+        assert index["type"] == "persistent" and index["sparse"]
+        database.collection(name).delete_index(index["id"])
+
+    for _ in range(2):
+        call_command("index_post_graph", str(feed.pk))
+
+    for name in collection_names:
+        assert len(post_indexes(name)) == 1
+        plan = database.aql.explain(
+            "FOR doc IN @@col FILTER doc._obstracts_post_id == @post REMOVE doc IN @@col",
+            bind_vars={"@col": name, "post": str(feed.pk)},
+        )
+        assert any(node["type"] == "IndexNode" for node in plan["nodes"])

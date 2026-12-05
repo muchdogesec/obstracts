@@ -130,6 +130,16 @@ class FeedProfile(models.Model):
         self.collection_name = self.generate_collection_name()
         return super().save(*args, **kwargs)
 
+    def ensure_post_graph_indexes(self, database):
+        for name in (self.vertex_collection, self.edge_collection):
+            database.collection(name).add_index({
+                "type": "persistent",
+                "name": "by_obstracts_post_id",
+                "fields": ["_obstracts_post_id"],
+                "sparse": True,
+                "inBackground": True,
+            })
+
     def visible_posts_count(self):
         return self.feed.posts.filter(
             deleted_manually=False, obstracts_post__processed=True
@@ -208,6 +218,7 @@ def create_collection(feed: FeedProfile):
             type="bundle", id="bundle--" + str(feed.id), objects=[feed.identity_dict]
         )
     )
+    feed.ensure_post_graph_indexes(s2a.arango.db)
     link_one_collection(
         s2a.arango.db, settings.ARANGODB_DATABASE_VIEW, feed.vertex_collection
     )
