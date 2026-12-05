@@ -1,3 +1,4 @@
+from time import perf_counter
 from typing import Callable
 import logging
 
@@ -287,8 +288,13 @@ def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
 
     # Bulk create with ignore_conflicts to handle duplicates
     if object_values_to_create:
+        insert_started = perf_counter()
         created = ObjectValue.objects.bulk_create(
             object_values_to_create, ignore_conflicts=True
+        )
+        logging.info(
+            "object_value_sql operation=insert duration_ms=%.2f",
+            (perf_counter() - insert_started) * 1000,
         )
         new_dupes = ObjectValue.objects.filter(
             stix_id__in=[obj.stix_id for obj in created],
@@ -296,10 +302,12 @@ def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
         ).exclude(
             file_id__in=[obj.file_id for obj in created],
         )
-        new_dupes.update(is_dupe=True)
+        deduplicate_started = perf_counter()
+        marked = new_dupes.update(is_dupe=True)
         logging.info(
-            f"Created {len(created)} ObjectValue records for {len(object_values_to_create)} objects"
+            "object_value_sql operation=deduplicate duration_ms=%.2f",
+            (perf_counter() - deduplicate_started) * 1000,
         )
-        logging.info(f"Marked {new_dupes.count()} ObjectValue records as duplicates")
+        logging.info("Marked %d ObjectValue records as duplicates", marked)
     else:
         logging.info("No ObjectValue records to create")
