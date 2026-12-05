@@ -745,14 +745,16 @@ class PostOnlyView(h4f_views.PostOnlyView):
     @decorators.action(
         detail=True,
         methods=["PATCH"],
-        serializer_class=serializers.CreateTaskSerializer,
+        serializer_class=serializers.ReindexPostSerializer,
     )
     def reindex(self, request, *args, **kwargs):
         s = self.get_serializer(data=request.data)
         s.is_valid(raise_exception=True)
         with transaction.atomic():
             _, h4f_job = self.new_reindex_post_job(request)
-            job = tasks.create_job_entry(h4f_job, s.validated_data["profile_id"])
+            job = tasks.create_job_entry(
+                h4f_job, s.validated_data["profile_id"], skip_pdf=s.validated_data["skip_pdf"],
+            )
         return Response(
             serializers.ObstractsJobSerializer(job).data, status=status.HTTP_201_CREATED
         )

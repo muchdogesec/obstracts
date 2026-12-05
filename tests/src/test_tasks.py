@@ -542,13 +542,16 @@ def test_process_post_admiralty_source_reliability(
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("generate_pdf", [True, False])
+@pytest.mark.parametrize("generate_pdf,skip_pdf", [(True, False), (False, False), (True, True)])
 def test_process_post_generate_pdf(
-    obstracts_job, fake_stixifier_processor, generate_pdf, settings
+    obstracts_job, fake_stixifier_processor, generate_pdf, skip_pdf, settings
 ):
     post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
     obstracts_job.profile.generate_pdf = generate_pdf
     obstracts_job.profile.save()
+    if skip_pdf:
+        obstracts_job.extra = {"skip_pdf": True}
+        obstracts_job.save(update_fields=["extra"])
     settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT = True  # ensure consistent test environment
 
     with (
@@ -560,9 +563,7 @@ def test_process_post_generate_pdf(
     ):
         mock_stixify_processor_cls.return_value = fake_stixifier_processor
         process_post.si(obstracts_job.id, post_id).delay()
-        assert (
-            mock_add_pdf_to_post.called == generate_pdf
-        )  # should only be called if generate_pdf == True
+        assert mock_add_pdf_to_post.called == (generate_pdf and not skip_pdf)
         file = models.File.objects.get(pk=post_id)
         assert file.processed == True
         mock_create_embedding.assert_called_once_with(include_non_incident=True)
