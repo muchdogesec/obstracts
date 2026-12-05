@@ -83,6 +83,19 @@ The webserver (Django) should now be running on: http://127.0.0.1:8001/
 
 You can access the Swagger UI for the API in a browser at: http://127.0.0.1:8001/api/schema/swagger-ui/
 
+### Repair stored extractions across feeds
+
+Set `REPAIR_PROFILE_ID` to the UUID of the extraction profile to use. Planning only records eligible post IDs and defaults to hidden posts with saved Markdown or full-text HTML. Use `--feed-id` to select feeds or `--limit` to bound the total number of posts.
+
+```shell
+python manage.py repair_post_batches plan repair.jsonl --profile-id "$REPAIR_PROFILE_ID" --batch-size 25
+python manage.py repair_post_batches run repair.jsonl --through-batch 1
+```
+
+The command submits one repair batch at a time. The worker reuses stored content and resumes missing processing stages. Each batch may incur model charges. After reviewing the first batch, rerun the same file with a higher `--through-batch` to continue or omit it to drain the plan.
+
+A controller interruption leaves its active job available for the next invocation. A failed batch stops the run. Review its job result before creating another plan for posts that still need repair.
+
 ## Contributing notes
 
 Obstracts is made up of different core external components that support most of its functionality.

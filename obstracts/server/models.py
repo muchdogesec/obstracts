@@ -82,6 +82,14 @@ class JobType(models.TextChoices):
     BUILD_CLUSTERS = "build-clusters"
 
 
+def posts_with_stored_reprocess_content(posts):
+    return posts.filter(
+        (models.Q(is_full_text=True) & ~models.Q(description=""))
+        | models.Q(obstracts_post__markdown_file__gt=""),
+        deleted_manually=False,
+    )
+
+
 class PDFCookieConsentMode(models.TextChoices):
     disable_all_js = "disable_all_js"
     remove_cookie_elements = "remove_cookie_elements"
