@@ -41,16 +41,21 @@ class Command(BaseCommand):
         run = actions.add_parser("run")
         run.add_argument("manifest", type=Path)
         run.add_argument("--wait-seconds", type=int, default=1800)
+        run.add_argument(
+            "--through-batch", type=int,
+            help="Stop after this manifest batch number. Raise the limit on a later run to continue.",
+        )
 
     def handle(self, *args, **options):
         path = options["manifest"]
         try:
             if options["action"] == "plan":
                 self.plan(path, options)
-            elif options["wait_seconds"] > 0:
-                self.run(path, options["wait_seconds"])
             else:
-                raise CommandError("--wait-seconds must be positive")
+                wait_seconds, through_batch = options["wait_seconds"], options["through_batch"]
+                if wait_seconds < 1 or (through_batch is not None and through_batch < 1):
+                    raise CommandError("--wait-seconds and --through-batch must be positive")
+                self.run(path, wait_seconds, through_batch)
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise CommandError(str(error)) from error
 
@@ -95,7 +100,7 @@ class Command(BaseCommand):
                 temporary_path.unlink()
         self.stdout.write(f"Planned {post_count} posts in {batch_count} batches in {path}")
 
-    def run(self, path, wait_seconds):
+    def run(self, path, wait_seconds, through_batch):
         with path.open() as manifest:
             metadata = json.loads(manifest.readline())
             if metadata["version"] != 1 or not isinstance(metadata["include_visible"], bool):
@@ -104,7 +109,7 @@ class Command(BaseCommand):
             profile = UUID(metadata["profile"])
             if not Profile.objects.filter(pk=profile).exists():
                 raise CommandError("Repair profile no longer exists")
-            for batch_number, line in enumerate(manifest, start=1):
+            for batch_number, line in enumerate(islice(manifest, through_batch), start=1):
                 batch = json.loads(line)
                 feed = UUID(batch["feed"])
                 post_ids = [str(UUID(value)) for value in batch["posts"]]
