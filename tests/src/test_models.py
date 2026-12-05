@@ -2,9 +2,12 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.core.management import call_command
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 import pytest
 from obstracts.server import models
 from obstracts.server.models import JobState
+from obstracts.server.values.values import process_uploaded_objects_hook
 from history4feed.app import models as h4f_models
 from datetime import datetime as dt
 from dogesec_commons.objects.helpers import ArangoDBHelper
@@ -354,3 +357,24 @@ def test_post_graph_indexes_provision_and_repair_existing_feed(feed_with_posts):
             bind_vars={"@col": name, "post": str(feed.pk)},
         )
         assert any(node["type"] == "IndexNode" for node in plan["nodes"])
+
+
+@pytest.mark.django_db
+def test_object_value_hook_marks_duplicates_without_a_second_lookup(feed_with_posts):
+    prior_post, current_post = list(feed_with_posts.feed.posts.order_by("pubdate")[:2])
+    stix_id = "ipv4-addr--8bec92f5-a1aa-533e-b9a3-9cbdd4393d91"
+    prior = models.ObjectValue.objects.create(
+        file_id=prior_post.pk, stix_id=stix_id, type="ipv4-addr",
+        values={"value": ["192.0.2.1"]},
+    )
+
+    with CaptureQueriesContext(connection) as captured:
+        process_uploaded_objects_hook(None, feed_with_posts.vertex_collection, [{
+            "id": stix_id, "type": "ipv4-addr", "value": "192.0.2.1",
+            "_stixify_report_id": f"report--{current_post.pk}",
+        }])
+
+    assert [query["sql"].split()[0] for query in captured.captured_queries] == ["INSERT", "UPDATE"]
+    prior.refresh_from_db()
+    assert prior.is_dupe
+    assert not models.ObjectValue.objects.get(file_id=current_post.pk, stix_id=stix_id).is_dupe

@@ -1,6 +1,11 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import perf_counter
 from typing import Callable
 import logging
 
+from django.db import transaction
+from django.db.models import Exists, OuterRef
 from stix2arango.stix2arango.stix2arango import post_upload_hook
 from obstracts.server.models import ObjectValue
 
@@ -248,6 +253,33 @@ def extract_object_metadata(obj: dict) -> dict:
     }
 
 
+_object_value_collection = ContextVar("object_value_collection", default=None)
+
+
+@contextmanager
+def collect_post_object_values(post_id):
+    """Collect the post's values while its ArangoDB transaction is open."""
+    values = {}
+    token = _object_value_collection.set((str(post_id), values))
+    try:
+        yield values
+    finally:
+        _object_value_collection.reset(token)
+
+
+@transaction.atomic
+def replace_post_object_values(file, values):
+    existing = file.object_values.all()
+    removed = list(existing.exclude(stix_id__in=values).values_list("stix_id", flat=True))
+    existing.delete()
+    persist_object_values([ObjectValue(file=file, **value) for value in values.values()])
+    if removed:
+        survivors = ObjectValue.objects.filter(stix_id__in=removed)
+        canonical = ObjectValue.objects.filter(stix_id=OuterRef("stix_id"), is_dupe=False)
+        replacements = survivors.filter(~Exists(canonical)).order_by("stix_id", "-id").distinct("stix_id")
+        ObjectValue.objects.filter(pk__in=replacements.values("pk")).update(is_dupe=False)
+
+
 @post_upload_hook(fail_on_error=True)
 def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
     """
@@ -266,6 +298,7 @@ def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
     logging.info(f"Processing {len(objects)} objects for ObjectValue extraction")
 
     # Build list of ObjectValue instances to create
+    collected = _object_value_collection.get()
     object_values_to_create = []
 
     for obj in objects:
@@ -277,18 +310,28 @@ def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
         metadata = extract_object_metadata(obj)
         if not metadata["values"]:
             continue
-        object_values_to_create.append(
-            ObjectValue(
-                file_id=post_uuid,
-                **metadata,
-                is_dupe=False,  # will be updated later in a deduplication step
-            )
-        )
+        if collected is not None:
+            post_id, values = collected
+            if post_uuid == post_id:
+                values.setdefault(metadata["stix_id"], metadata)
+        else:
+            object_values_to_create.append(ObjectValue(file_id=post_uuid, **metadata))
 
+    if collected is not None:
+        return
+    persist_object_values(object_values_to_create)
+
+
+def persist_object_values(object_values_to_create):
     # Bulk create with ignore_conflicts to handle duplicates
     if object_values_to_create:
+        insert_started = perf_counter()
         created = ObjectValue.objects.bulk_create(
             object_values_to_create, ignore_conflicts=True
+        )
+        logging.info(
+            "object_value_sql operation=insert duration_ms=%.2f",
+            (perf_counter() - insert_started) * 1000,
         )
         new_dupes = ObjectValue.objects.filter(
             stix_id__in=[obj.stix_id for obj in created],
@@ -296,10 +339,12 @@ def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
         ).exclude(
             file_id__in=[obj.file_id for obj in created],
         )
-        new_dupes.update(is_dupe=True)
+        deduplicate_started = perf_counter()
+        marked = new_dupes.update(is_dupe=True)
         logging.info(
-            f"Created {len(created)} ObjectValue records for {len(object_values_to_create)} objects"
+            "object_value_sql operation=deduplicate duration_ms=%.2f",
+            (perf_counter() - deduplicate_started) * 1000,
         )
-        logging.info(f"Marked {new_dupes.count()} ObjectValue records as duplicates")
+        logging.info("Marked %d ObjectValue records as duplicates", marked)
     else:
         logging.info("No ObjectValue records to create")
