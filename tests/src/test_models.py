@@ -4,6 +4,7 @@ from django.conf import settings
 from django.core.management import call_command
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 import pytest
 from obstracts.server import models
 from obstracts.server.models import JobState
@@ -139,6 +140,33 @@ def test_update_identities():
                 break
         else:
             raise AssertionError("identity not found")
+
+
+@pytest.mark.django_db
+def test_freshness_only_save_does_not_rewrite_feed_identity():
+    h4f_feed = h4f_models.Feed.objects.create(
+        title="Example feed",
+        url="https://example.com/stable-feed",
+    )
+    feed = h4f_feed.obstracts_feed
+    collection = ArangoDBHelper(settings.VIEW_NAME, None).db.collection(
+        feed.vertex_collection
+    )
+    identity_id = feed.identity["id"]
+    before = next(collection.find({"id": identity_id}))
+
+    h4f_feed.freshness = timezone.now()
+    h4f_feed.save(update_fields=["freshness"])
+
+    after = next(collection.find({"id": identity_id}))
+    assert after["_rev"] == before["_rev"]
+
+    h4f_feed.title = "Updated example feed"
+    h4f_feed.save(update_fields=["title"])
+
+    changed = next(collection.find({"id": identity_id}))
+    assert changed["name"] == "Updated example feed"
+    assert changed["_rev"] != after["_rev"]
 
 
 @pytest.mark.django_db

@@ -229,16 +229,18 @@ def create_collection(feed: FeedProfile):
 
 def update_identities(feed: FeedProfile):
     identity = feed.identity_dict
-    identity["_record_modified"] = timezone.now().isoformat().replace("+00:00", "Z")
     query = """
+    LET identity_fields = ATTRIBUTES(@identity)
     FOR doc IN @@vertex_collection
     FILTER doc.id == @identity.id
-    UPDATE doc WITH @identity IN @@vertex_collection
+    FILTER KEEP(doc, identity_fields) != @identity
+    UPDATE doc WITH MERGE(@identity, { _record_modified: @record_modified }) IN @@vertex_collection
     RETURN doc._key
     """
     binds = {
         "@vertex_collection": feed.vertex_collection,
         "identity": identity,
+        "record_modified": timezone.now().isoformat().replace("+00:00", "Z"),
     }
 
     from django.http.request import HttpRequest
