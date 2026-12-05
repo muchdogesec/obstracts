@@ -84,8 +84,11 @@ def test_retrieve_posts(client, feed_with_posts, api_schema):
 
 
 @pytest.mark.django_db
-def test_reindex_post(client, feed_with_posts, stixifier_profile, api_schema):
+@pytest.mark.parametrize("skip_pdf", [False, True])
+def test_reindex_post(client, feed_with_posts, stixifier_profile, api_schema, skip_pdf):
     payload = {"profile_id": stixifier_profile.id}
+    if skip_pdf:
+        payload["skip_pdf"] = True
     mocked_job = make_h4f_job(feed_with_posts)
     with (
         patch.object(
@@ -109,8 +112,9 @@ def test_reindex_post(client, feed_with_posts, stixifier_profile, api_schema):
         assert resp.status_code == 201, resp.content
         mock_request_s_class.assert_called_once()
         mock_create_job_entry.assert_called_once_with(
-            mocked_job, uuid.UUID(str(stixifier_profile.id))
+            mocked_job, uuid.UUID(str(stixifier_profile.id)), skip_pdf=skip_pdf,
         )
+        assert resp.data["extra"] == ({"skip_pdf": True} if skip_pdf else None)
         api_schema["/api/v1/posts/{post_id}/reindex/"]["PATCH"].validate_response(
             Transport.get_st_response(resp)
         )

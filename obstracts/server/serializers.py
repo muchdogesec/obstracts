@@ -97,6 +97,14 @@ class CreateTaskSerializer(serializers.Serializer):
     )
 
 
+class ReindexPostSerializer(CreateTaskSerializer):
+    skip_pdf = serializers.BooleanField(
+        write_only=True,
+        default=False,
+        help_text="Keep any archived PDF and do not generate one during HTML recapture.",
+    )
+
+
 class ReindexFeedSerializer(CreateTaskSerializer):
     only_hidden_posts = serializers.BooleanField(
         write_only=True,

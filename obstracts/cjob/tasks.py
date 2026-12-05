@@ -125,13 +125,14 @@ def job_completed_with_error(job_id, require_complete=False):
         cache.change_lock(get_lock_id(job), extraction_lock_owner(job))
 
 
-def create_job_entry(h4f_job: h4f_models.Job, profile_id, **extra):
+def create_job_entry(h4f_job: h4f_models.Job, profile_id, *, skip_pdf=False, **extra):
     job = Job.objects.create(
         id=h4f_job.id,
         history4feed_job=h4f_job,
         feed_id=h4f_job.feed_id,
         profile_id=profile_id,
         type=models.JobType.FEED_INDEX,
+        extra={"skip_pdf": True} if skip_pdf else None,
     )
     feed_fields = [
         "pdfshift_cookie_settings",
@@ -712,7 +713,12 @@ def process_post(
         if reuse_markdown and not saved_markdown and not (post.is_full_text and post.description):
             raise ValueError("No saved Markdown or full-text HTML to retry extraction")
 
-        if not reuse_markdown and profile.generate_pdf and (not is_reprocess or not file.pdf_file):
+        if (
+            not reuse_markdown
+            and not (job.extra or {}).get("skip_pdf", False)
+            and profile.generate_pdf
+            and (not is_reprocess or not file.pdf_file)
+        ):
             add_pdf_to_post.delay(job_id, post_id)
 
         checkpoint_key = None
