@@ -1516,3 +1516,73 @@ def test_repair_refreshes_stale_embedding_and_reuses_current_vector(feed_with_po
 
         file.create_embedding(include_non_incident=True, refresh_if_stale=True)
         assert create.call_count == 2
+
+
+@pytest.mark.django_db
+def test_repair_resumes_failed_object_value_projection_without_republishing(
+    obstracts_job_reprocess, fake_stixifier_processor
+):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from obstracts.server.values import values
+
+    post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
+    job = obstracts_job_reprocess
+    job.extra.update(skip_extraction=False, reuse_markdown=True, resume_missing_stages=True)
+    job.save(update_fields=["extra"])
+    file = models.File.objects.get(pk=post_id)
+    file.markdown_file.save("repair-values.md", io.BytesIO(b"Saved article text"))
+    stale_id = "ipv4-addr--5927bde4-5119-52ec-a9ea-179f1b3ca763"
+    new_id = "ipv4-addr--8bec92f5-a1aa-533e-b9a3-9cbdd4393d91"
+    stale = models.ObjectValue.objects.create(
+        file=file, stix_id=stale_id, type="ipv4-addr", values={"value": ["192.0.2.1"]}
+    )
+    surviving_duplicate = models.ObjectValue.objects.create(
+        file_id="42a5d042-26fa-41f3-8850-307be3f330cf",
+        stix_id=stale_id, type="ipv4-addr", values=stale.values, is_dupe=True,
+    )
+
+    def upload(*args, **kwargs):
+        with CaptureQueriesContext(connection) as captured:
+            for _ in range(2):
+                values.process_uploaded_objects_hook(None, file.feed.vertex_collection, [{
+                    "id": new_id, "type": "ipv4-addr", "value": "192.0.2.2",
+                    "_stixify_report_id": f"report--{post_id}",
+                }])
+        assert not captured.captured_queries
+
+    fake_stixifier_processor.upload_to_arango.side_effect = upload
+    write_projection = values.persist_object_values
+    with (
+        patch("obstracts.cjob.tasks.StixifyProcessor", return_value=fake_stixifier_processor),
+        patch("obstracts.cjob.helpers.graph_matches_saved_report", return_value=True),
+        patch("obstracts.server.models.File.create_embedding"),
+        patch.object(values, "persist_object_values", side_effect=RuntimeError("postgres unavailable")),
+    ):
+        process_post.si(job.id, post_id).delay()
+
+    job.refresh_from_db()
+    file.refresh_from_db()
+    assert (job.failed_processes, job.processed_items) == (1, 0)
+    assert file.repair_checkpoint["graph_published"]
+    assert set(file.repair_checkpoint["pending_object_values"]) == {new_id}
+    assert list(file.object_values.values_list("stix_id", flat=True)) == [stale_id]
+
+    with (
+        patch("obstracts.cjob.tasks.StixifyProcessor", return_value=fake_stixifier_processor),
+        patch("obstracts.cjob.helpers.graph_matches_saved_report", return_value=True),
+        patch("obstracts.server.models.File.create_embedding"),
+        patch.object(values, "persist_object_values", wraps=write_projection) as persist,
+    ):
+        process_post.si(job.id, post_id).delay()
+
+    persist.assert_called_once()
+    fake_stixifier_processor.txt2stix.assert_called_once()
+    fake_stixifier_processor.upload_to_arango.assert_called_once()
+    file.refresh_from_db()
+    job.refresh_from_db()
+    surviving_duplicate.refresh_from_db()
+    assert "pending_object_values" not in file.repair_checkpoint
+    assert list(file.object_values.values_list("stix_id", flat=True)) == [new_id]
+    assert not surviving_duplicate.is_dupe
+    assert (job.failed_processes, job.processed_items) == (1, 1)

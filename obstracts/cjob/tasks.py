@@ -21,6 +21,7 @@ import requests
 from obstracts.cjob import helpers
 from obstracts.classifier.models import DocumentEmbedding
 import obstracts.classifier.tasks as classifier_tasks
+from obstracts.server.values.values import collect_post_object_values, replace_post_object_values
 from obstracts.server.statistics import build_data_and_add_to_cache
 from ..server.models import Job
 from ..server import models
@@ -736,7 +737,7 @@ def process_post(
                     # The versioned marker still identifies compatible extracted data.
                     checkpoint["extraction"] = file.txt2stix_data
 
-        if graph_published:
+        if graph_published and "pending_object_values" not in checkpoint:
             should_embed = file.ai_describes_incident or settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT
             if (
                 file.processed
@@ -761,6 +762,9 @@ def process_post(
         if graph_published:
             if job.is_cancelled():
                 raise CancelledJob()
+            if "pending_object_values" in checkpoint:
+                with processor.timed_stage("object_values"):
+                    _publish_post_object_values(file, checkpoint)
             _finish_post_processing(file, profile, processor, refresh_embedding=True)
             record_post_result(job_id, processed=1, claim=claim)
             return job_id
@@ -833,24 +837,33 @@ def process_post(
             raise CancelledJob()
         if checkpoint_key is None and file.repair_checkpoint is not None:
             models.File.objects.filter(pk=file.pk).update(repair_checkpoint=None)
-        with processor.timed_stage("graph_upload"):
-            processor.upload_to_arango(
-                before_upload=partial(PostOnlyView.remove_graph_objects, file),
-            )
-        file.object_values.all().delete()
+        with collect_post_object_values(post_id) as object_values:
+            with processor.timed_stage("graph_upload"):
+                processor.upload_to_arango(
+                    before_upload=partial(PostOnlyView.remove_graph_objects, file),
+                )
 
         if not saved_markdown and getattr(processor, "md_file", None):
             _save_post_markdown(file, processor)
 
         if checkpoint_key is None:
-            file.set_txt2stix_data(processor.txt2stix_data)
+            with transaction.atomic():
+                with processor.timed_stage("object_values"):
+                    replace_post_object_values(file, object_values)
+                file.set_txt2stix_data(processor.txt2stix_data)
             file.repair_checkpoint = None
         else:
             # Persist the publication marker beside the corresponding metadata.
             with transaction.atomic():
                 file.set_txt2stix_data(processor.txt2stix_data)
-                file.repair_checkpoint = {"key": checkpoint_key, "graph_published": True}
+                file.repair_checkpoint = {
+                    "key": checkpoint_key,
+                    "graph_published": True,
+                    "pending_object_values": object_values,
+                }
                 file.save(update_fields=["markdown_file", "repair_checkpoint"])
+            with processor.timed_stage("object_values"):
+                _publish_post_object_values(file, file.repair_checkpoint)
 
         _finish_post_processing(
             file, profile, processor, refresh_embedding=checkpoint_key is not None
@@ -870,6 +883,15 @@ def process_post(
     else:
         record_post_result(job_id, processed=1, claim=claim)
     return job_id
+
+
+@transaction.atomic
+def _publish_post_object_values(file, checkpoint):
+    replace_post_object_values(file, checkpoint["pending_object_values"])
+    file.repair_checkpoint = {
+        "key": checkpoint["key"], "graph_published": True,
+    }
+    file.save(update_fields=["repair_checkpoint"])
 
 
 def _save_post_markdown(file, processor):
