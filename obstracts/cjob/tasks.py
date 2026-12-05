@@ -185,7 +185,10 @@ def create_reprocessing_job(
         processing_plan=plan,
         resume_after=timezone.now() + DISPATCH_RECOVERY_DELAY,
     )
-    transaction.on_commit(lambda: extraction_chain(job.id, job.type).apply_async())
+    # The recovery task can republish the saved plan if the broker is unavailable.
+    transaction.on_commit(
+        lambda: extraction_chain(job.id, job.type).apply_async(), robust=True
+    )
     return job
 
 

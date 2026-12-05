@@ -4,6 +4,8 @@ from unittest.mock import ANY, MagicMock, patch, call
 import pytest
 import uuid
 from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
+from django.utils import timezone
+from kombu.exceptions import OperationalError
 from obstracts.cjob.tasks import (
     add_pdf_to_post,
     build_topic_clusters,
@@ -163,6 +165,33 @@ def test_reprocess_job_persists_plan_before_publishing(
 
         build_chain.assert_called_once_with(job.id, models.JobType.REPROCESS_POSTS)
         build_chain.return_value.apply_async.assert_called_once_with()
+
+
+@pytest.mark.django_db
+def test_reprocess_job_recovers_after_initial_broker_failure(
+    feed_with_posts, stixifier_profile, django_capture_on_commit_callbacks
+):
+    post = feed_with_posts.feed.posts.first()
+    options = {"profile_id": stixifier_profile.id, "skip_extraction": False}
+
+    with patch("obstracts.cjob.tasks.extraction_chain") as build_chain:
+        publish = build_chain.return_value.apply_async
+        publish.side_effect = [OperationalError("broker unavailable"), None]
+
+        with django_capture_on_commit_callbacks(execute=True):
+            job = create_reprocessing_job(feed_with_posts, [post], options)
+
+        job.refresh_from_db()
+        assert job.state == models.JobState.QUEUED
+        assert job.processing_plan == [[str(post.id), None]]
+        models.Job.objects.filter(pk=job.pk).update(resume_after=timezone.now())
+
+        with django_capture_on_commit_callbacks(execute=True):
+            recover_stalled_extraction_jobs.run()
+
+        assert publish.call_count == 2
+        assert build_chain.call_args.args == (job.id, models.JobType.REPROCESS_POSTS)
+        assert models.Job.objects.filter(feed_id=feed_with_posts.id).count() == 1
 
 
 @pytest.mark.django_db
