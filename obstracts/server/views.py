@@ -419,11 +419,7 @@ class FeedView(h4f_views.FeedView):
         s.is_valid(raise_exception=True)
         posts = models.h4f_models.Post.objects.filter(feed_id=feed.pk)
         if s.validated_data.get("reuse_markdown"):
-            posts = posts.filter(
-                (Q(is_full_text=True) & ~Q(description=""))
-                | Q(obstracts_post__markdown_file__gt=""),
-                deleted_manually=False,
-            )
+            posts = models.posts_with_stored_reprocess_content(posts)
         else:
             posts = posts.filter(is_full_text=True)
         if s.validated_data["only_hidden_posts"]:

@@ -161,7 +161,7 @@ def create_pdf_reindex_job(feed, files):
 
 
 def create_reprocessing_job(
-    feed, posts: list[models.h4f_models.Post], options: dict | None = None
+    feed, posts: list[models.h4f_models.Post], options: dict | None = None, *, job_id=None
 ):
     options = dict(options or {})
     profile_id = options.pop("profile_id", None)
@@ -176,7 +176,7 @@ def create_reprocessing_job(
         plan.append([str(post.id), str(override) if override else None])
 
     job = models.Job.objects.create(
-        id=uuid.uuid4(),
+        id=job_id or uuid.uuid4(),
         type=models.JobType.REPROCESS_POSTS,
         feed_id=feed.id,
         profile_id=profile_id,
