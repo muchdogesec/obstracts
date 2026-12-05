@@ -3,6 +3,8 @@ import logging
 import uuid
 from datetime import timedelta
 from functools import partial
+from hashlib import sha256
+from importlib.metadata import version
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from celery import shared_task, chain, current_task, Task as CeleryTask
 from celery.worker.request import Request
@@ -709,6 +711,41 @@ def process_post(
         if not reuse_markdown and profile.generate_pdf and (not is_reprocess or not file.pdf_file):
             add_pdf_to_post.delay(job_id, post_id)
 
+        checkpoint_key = None
+        graph_published = False
+        if options.get("resume_missing_stages"):
+            source = saved_markdown if saved_markdown else post.description
+            checkpoint_key = {
+                "source_digest": sha256(source.encode()).hexdigest(),
+                "source_type": "markdown" if saved_markdown else "html",
+                "profile_id": str(profile.pk),
+                "txt2stix_version": version("txt2stix"),
+            }
+            has_versioned_checkpoint = file.repair_checkpoint is not None
+            checkpoint = file.repair_checkpoint or {}
+            if checkpoint.get("key") != checkpoint_key:
+                checkpoint = {}
+            has_published_extraction = file.txt2stix_data is not None and (
+                checkpoint.get("graph_published") or (
+                    not has_versioned_checkpoint and file.profile_id == profile.pk
+                )
+            )
+            if saved_markdown and has_published_extraction:
+                graph_published = helpers.graph_matches_saved_report(file, profile, saved_markdown)
+                if checkpoint.get("graph_published") and not graph_published:
+                    # The versioned marker still identifies compatible extracted data.
+                    checkpoint["extraction"] = file.txt2stix_data
+
+        if graph_published:
+            should_embed = file.ai_describes_incident or settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT
+            if (
+                file.processed
+                and file.profile_id == profile.pk
+                and (not should_embed or file.embedding_matches_current_text())
+            ):
+                record_post_result(job_id, processed=1, claim=claim)
+                return job_id
+
         mode = "html_article"
         stream = io.BytesIO((post.description or "").encode())
         stream.name = f"post-{post_id}.html"
@@ -721,6 +758,13 @@ def process_post(
             report_id=post_id,
             base_url=post.link,
         )
+        if graph_published:
+            if job.is_cancelled():
+                raise CancelledJob()
+            _finish_post_processing(file, profile, processor, refresh_embedding=True)
+            record_post_result(job_id, processed=1, claim=claim)
+            return job_id
+
         processor.collection_name = job.feed.collection_name
         properties = ReportProperties(
             name=post.title,
@@ -757,13 +801,38 @@ def process_post(
         else:
             with processor.timed_stage("conversion"):
                 processor.file2txt()
+            if checkpoint_key is not None:
+                if job.is_cancelled():
+                    raise CancelledJob()
+                with transaction.atomic():
+                    _save_post_markdown(file, processor)
+                    file.save(update_fields=["markdown_file"])
+                saved_markdown = processor.output_md
+                checkpoint_key = {
+                    **checkpoint_key,
+                    "source_digest": sha256(saved_markdown.encode()).hexdigest(),
+                    "source_type": "markdown",
+                }
+
+        if checkpoint_key is not None and "extraction" in checkpoint:
+            txt2stix_data = Txt2StixData.model_validate(checkpoint["extraction"])
 
         with processor.timed_stage("extraction"):
             bundler = processor.txt2stix(txt2stix_data, strict=True)
+        if checkpoint_key is not None:
+            checkpoint = {
+                "key": checkpoint_key,
+                "extraction": processor.txt2stix_data.model_dump(
+                    mode="json", exclude_unset=True, exclude_none=True
+                ),
+            }
+            models.File.objects.filter(pk=file.pk).update(repair_checkpoint=checkpoint)
         with processor.timed_stage("bundle_write"):
             processor.write_bundle(bundler)
         if job.is_cancelled():
             raise CancelledJob()
+        if checkpoint_key is None and file.repair_checkpoint is not None:
+            models.File.objects.filter(pk=file.pk).update(repair_checkpoint=None)
         with processor.timed_stage("graph_upload"):
             processor.upload_to_arango(
                 before_upload=partial(PostOnlyView.remove_graph_objects, file),
@@ -771,26 +840,20 @@ def process_post(
         file.object_values.all().delete()
 
         if not saved_markdown and getattr(processor, "md_file", None):
-            file.markdown_file.save("markdown.md", processor.md_file.open(), save=False)
-            models.FileImage.objects.filter(report=file).delete()  # remove old references
+            _save_post_markdown(file, processor)
 
-            for image in processor.md_images:
-                models.FileImage.objects.create(
-                    report=file, file=File(image, image.name), name=image.name
-                )
+        if checkpoint_key is None:
+            file.set_txt2stix_data(processor.txt2stix_data)
+            file.repair_checkpoint = None
+        else:
+            # Persist the publication marker beside the corresponding metadata.
+            with transaction.atomic():
+                file.set_txt2stix_data(processor.txt2stix_data)
+                file.repair_checkpoint = {"key": checkpoint_key, "graph_published": True}
+                file.save(update_fields=["markdown_file", "repair_checkpoint"])
 
-        file.set_txt2stix_data(processor.txt2stix_data)
-        with processor.timed_stage("embedding"):
-            file.create_embedding(include_non_incident=settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT)
-
-        file.processed = True
-        file.profile = profile
-        file.save(
-            update_fields=[
-                "processed",
-                "markdown_file",
-                "profile",
-            ]
+        _finish_post_processing(
+            file, profile, processor, refresh_embedding=checkpoint_key is not None
         )
     except CancelledJob:
         msg = f"job cancelled by user for post {post_id}"
@@ -807,6 +870,28 @@ def process_post(
     else:
         record_post_result(job_id, processed=1, claim=claim)
     return job_id
+
+
+def _save_post_markdown(file, processor):
+    with processor.md_file.open() as markdown:
+        file.markdown_file.save("markdown.md", markdown, save=False)
+    models.FileImage.objects.filter(report=file).delete()
+    for image in processor.md_images:
+        models.FileImage.objects.create(
+            report=file, file=File(image, image.name), name=image.name
+        )
+
+
+def _finish_post_processing(file, profile, processor, *, refresh_embedding):
+    embedding_options = {"include_non_incident": settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT}
+    if refresh_embedding:
+        embedding_options["refresh_if_stale"] = True
+    with processor.timed_stage("embedding"):
+        file.create_embedding(**embedding_options)
+
+    file.processed = True
+    file.profile = profile
+    file.save(update_fields=["processed", "markdown_file", "profile", "repair_checkpoint"])
 
 
 @shared_task(queue=auxiliary_queue(), soft_time_limit=PDF_TASK_SOFT_LIMIT)

@@ -178,7 +178,19 @@ class ReprocessSinglePostSerializer(serializers.Serializer):
         help_text="Retry extraction from saved Markdown or stored full-text HTML without regenerating PDFs.",
     )
 
+    resume_missing_stages = serializers.BooleanField(
+        write_only=True,
+        required=False,
+        help_text="Use stored content and resume the earliest unfinished stage. Requires skip_extraction=false.",
+    )
+
     def validate(self, attrs):
+        if attrs.get("resume_missing_stages"):
+            if attrs["skip_extraction"] or attrs.get("reuse_markdown") is False:
+                raise serializers.ValidationError(
+                    {"resume_missing_stages": "Requires skip_extraction=false and stored content reuse."}
+                )
+            attrs["reuse_markdown"] = True
         if attrs.get("reuse_markdown") and attrs["skip_extraction"]:
             raise serializers.ValidationError(
                 {"reuse_markdown": "Requires skip_extraction=false."}
@@ -232,9 +244,10 @@ class ReprocessFeedPostsSerializer(ReprocessSinglePostSerializer):
                     ]
                 }
             )
+        attrs = super().validate(attrs)
         if attrs.get("reuse_markdown"):
             attrs.setdefault("max_posts", 50)
-        return super().validate(attrs)
+        return attrs
 
 
 class ReindexPDFsSerializer(serializers.Serializer):

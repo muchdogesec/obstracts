@@ -935,7 +935,8 @@ def test_list_posts_does_not_include_topics_or_similar(client, posts_with_cluste
     )
 
 @pytest.mark.django_db
-def test_retry_extraction_is_in_post_job_history(client, feed_with_posts, stixifier_profile):
+@pytest.mark.parametrize("repair_options", [{"reuse_markdown": True}, {"resume_missing_stages": True}])
+def test_retry_extraction_is_in_post_job_history(client, feed_with_posts, stixifier_profile, repair_options):
     post = feed_with_posts.feed.posts.first()
     post.is_full_text = True
     post.description = "<p>Stored article</p>"
@@ -945,7 +946,7 @@ def test_retry_extraction_is_in_post_job_history(client, feed_with_posts, stixif
         data={
             "profile_id": stixifier_profile.id,
             "skip_extraction": False,
-            "reuse_markdown": True,
+            **repair_options,
         },
         content_type="application/json",
     )

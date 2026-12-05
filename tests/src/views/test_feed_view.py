@@ -552,8 +552,9 @@ def test_reprocess_posts__uses_pubdate_after(client, feed_with_posts, stixifier_
     assert data["profile_id"] == str(stixifier_profile.id)
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("repair_options", [{"reuse_markdown": True}, {"resume_missing_stages": True}])
 def test_retry_extractions_limits_feed_job_to_oldest_matching_posts(
-    client, feed_with_posts, stixifier_profile
+    client, feed_with_posts, stixifier_profile, repair_options
 ):
     eligible = feed_with_posts.feed.posts.filter(is_full_text=True, deleted_manually=False)
     eligible.update(description="<p>Stored article</p>")
@@ -563,7 +564,7 @@ def test_retry_extractions_limits_feed_job_to_oldest_matching_posts(
         data={
             "profile_id": stixifier_profile.id,
             "skip_extraction": False,
-            "reuse_markdown": True,
+            **repair_options,
             "only_hidden_posts": False,
             "max_posts": 1,
         },

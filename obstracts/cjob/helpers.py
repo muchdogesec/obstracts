@@ -24,3 +24,33 @@ def run_on_collections(job: Job, knowledgebase):
             job.extra['processed_feeds'] += 1
             job.extra['unique_objects'] += processed_count
             job.save(update_fields=["processed_items", "extra"])
+
+
+def graph_matches_saved_report(file, profile, markdown):
+    """Confirm an existing graph belongs to the selected source and profile."""
+    db = ArangoDBHelper(None, None).db
+    collection = file.feed.vertex_collection
+    if not db.has_collection(collection):
+        return False
+
+    matches = db.aql.execute(
+        """
+        FOR report IN @@collection
+            FILTER report.id == @report_id
+            FILTER report._obstracts_post_id == @post_id
+            FILTER report.description == @markdown
+            FOR reference IN NOT_NULL(report.external_references, [])
+                FILTER reference.source_name == "obstracts_profile_id"
+                FILTER reference.external_id == @profile_id
+                LIMIT 1
+                RETURN true
+        """,
+        bind_vars={
+            "@collection": collection,
+            "report_id": file.report_id,
+            "post_id": str(file.post_id),
+            "profile_id": str(profile.pk),
+            "markdown": markdown,
+        },
+    )
+    return next(iter(matches), False)

@@ -22,7 +22,7 @@ def _openai_client():
     return openai.Client()
 
 
-def compute_embedding_for_document(doc: DocumentEmbedding):
+def compute_embedding_for_document(doc: DocumentEmbedding, *, update_text=False):
     """Fetch a document by id, compute embedding using OpenAI small-3."""
     if not doc.text:
         raise ValueError("Document text is empty, cannot compute embedding")
@@ -35,7 +35,10 @@ def compute_embedding_for_document(doc: DocumentEmbedding):
         vec = resp.data[0].embedding  # list of floats
         # store as list of floats; `updated_at` is auto-updated by the model
         doc.embedding = vec
-        doc.save(update_fields=["embedding", "updated_at"])
+        update_fields = ["embedding", "updated_at"]
+        if update_text:
+            update_fields.append("text")
+        doc.save(update_fields=update_fields)
         print(f"Saved embedding for doc {doc.pk}")
     except Exception as e:
         print(f"Embedding failed for {doc.pk}: {e}")
