@@ -1,4 +1,5 @@
 import io
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch, call
 import pytest
 import uuid
@@ -1290,3 +1291,228 @@ def test_retry_extractions_uses_stored_content_only(
             assert file.markdown_file.name == original_markdown_name
         else:
             fake_stixifier_processor.file2txt.assert_called_once()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("source_changed", [False, True])
+def test_resume_missing_stages_reuses_compatible_extraction_after_graph_failure(
+    obstracts_job_reprocess, fake_stixifier_processor, source_changed
+):
+    post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
+    job = obstracts_job_reprocess
+    job.extra.update(
+        skip_extraction=False, reuse_markdown=True, resume_missing_stages=True
+    )
+    job.save(update_fields=["extra"])
+
+    file = models.File.objects.get(pk=post_id)
+    file.markdown_file.save("repair-source.md", io.BytesIO(b"Saved article text"))
+    saved_extraction = fake_stixifier_processor.txt2stix_data
+    fake_stixifier_processor.upload_to_arango.side_effect = [
+        RuntimeError("graph temporarily unavailable"),
+        None,
+    ]
+
+    with (
+        patch(
+            "obstracts.cjob.tasks.StixifyProcessor",
+            return_value=fake_stixifier_processor,
+        ),
+        patch("obstracts.server.models.File.create_embedding"),
+        patch("obstracts.cjob.tasks.add_pdf_to_post.delay") as generate_pdf,
+    ):
+        process_post.si(job.id, post_id).delay()
+        job.refresh_from_db()
+        assert job.failed_processes == 1
+        file.refresh_from_db()
+        assert file.repair_checkpoint["extraction"]
+        if source_changed:
+            file.markdown_file.save("changed.md", io.BytesIO(b"Edited article text"))
+
+        process_post.si(job.id, post_id).delay()
+
+    generate_pdf.assert_not_called()
+    fake_stixifier_processor.file2txt.assert_not_called()
+    assert fake_stixifier_processor.txt2stix.call_args_list == [
+        call(None, strict=True),
+        call(None if source_changed else saved_extraction, strict=True),
+    ]
+    job.refresh_from_db()
+    file.refresh_from_db()
+    assert job.processed_items == 1
+    assert file.processed
+    assert file.repair_checkpoint["graph_published"] is True
+
+
+
+@pytest.mark.django_db
+def test_resume_missing_stages_skips_extraction_and_graph_after_embedding_failure(
+    obstracts_job_reprocess, fake_stixifier_processor
+):
+    post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
+    job = obstracts_job_reprocess
+    job.extra.update(
+        skip_extraction=False, reuse_markdown=True, resume_missing_stages=True
+    )
+    job.save(update_fields=["extra"])
+    file = models.File.objects.get(pk=post_id)
+    file.markdown_file.save("resume-embedding.md", io.BytesIO(b"Saved article text"))
+
+    with (
+        patch("obstracts.cjob.tasks.StixifyProcessor", return_value=fake_stixifier_processor),
+        patch("obstracts.cjob.helpers.graph_matches_saved_report", return_value=True),
+        patch(
+            "obstracts.server.models.File.create_embedding",
+            side_effect=[RuntimeError("embedding temporarily unavailable"), None],
+        ) as embed,
+        patch("obstracts.cjob.tasks.add_pdf_to_post.delay") as generate_pdf,
+    ):
+        process_post.si(job.id, post_id).delay()
+        file.refresh_from_db()
+        assert file.repair_checkpoint["graph_published"]
+        assert file.txt2stix_data
+        process_post.si(job.id, post_id).delay()
+
+    assert embed.call_count == 2
+    generate_pdf.assert_not_called()
+    fake_stixifier_processor.file2txt.assert_not_called()
+    fake_stixifier_processor.txt2stix.assert_called_once()
+    fake_stixifier_processor.upload_to_arango.assert_called_once()
+    job.refresh_from_db()
+    assert (job.failed_processes, job.processed_items) == (1, 1)
+
+
+@pytest.mark.django_db
+def test_resume_missing_stages_complete_post_is_a_noop(
+    obstracts_job_reprocess, fake_stixifier_processor, settings
+):
+    post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
+    job = obstracts_job_reprocess
+    job.extra.update(
+        skip_extraction=False, reuse_markdown=True, resume_missing_stages=True
+    )
+    job.save(update_fields=["extra"])
+    settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT = False
+    fake_stixifier_processor.txt2stix_data.content_check.describes_incident = False
+    file = models.File.objects.get(pk=post_id)
+    file.markdown_file.save("resume-complete.md", io.BytesIO(b"Saved article text"))
+
+    with (
+        patch(
+            "obstracts.cjob.tasks.StixifyProcessor",
+            return_value=fake_stixifier_processor,
+        ) as processor,
+        patch("obstracts.cjob.helpers.graph_matches_saved_report", return_value=True),
+    ):
+        process_post.si(job.id, post_id).delay()
+        process_post.si(job.id, post_id).delay()
+
+    processor.assert_called_once()
+    fake_stixifier_processor.upload_to_arango.assert_called_once()
+    job.refresh_from_db()
+    assert (job.failed_processes, job.processed_items) == (0, 2)
+
+
+@pytest.mark.django_db
+def test_resume_missing_stages_checkpoints_html_conversion_before_extraction(
+    obstracts_job_reprocess, fake_stixifier_processor
+):
+    post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
+    job = obstracts_job_reprocess
+    job.extra.update(
+        skip_extraction=False, reuse_markdown=True, resume_missing_stages=True
+    )
+    job.save(update_fields=["extra"])
+    file = models.File.objects.get(pk=post_id)
+    file.markdown_file = ""
+    file.save(update_fields=["markdown_file"])
+    file.post.is_full_text = True
+    file.post.save(update_fields=["is_full_text"])
+    fake_stixifier_processor.output_md = "Generated MD File"
+    fake_stixifier_processor.txt2stix.side_effect = [
+        RuntimeError("model temporarily unavailable"),
+        fake_stixifier_processor.bundler,
+    ]
+
+    with (
+        patch("obstracts.cjob.tasks.StixifyProcessor", return_value=fake_stixifier_processor),
+        patch("obstracts.server.models.File.create_embedding"),
+        patch("obstracts.cjob.tasks.add_pdf_to_post.delay") as generate_pdf,
+    ):
+        process_post.si(job.id, post_id).delay()
+        file.refresh_from_db()
+        assert file.markdown_file
+        process_post.si(job.id, post_id).delay()
+
+    generate_pdf.assert_not_called()
+    fake_stixifier_processor.file2txt.assert_called_once()
+    fake_stixifier_processor.upload_to_arango.assert_called_once()
+    job.refresh_from_db()
+    assert (job.failed_processes, job.processed_items) == (1, 1)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("versioned_checkpoint", [False, True])
+def test_resume_missing_stages_uses_verified_historical_graph(
+    obstracts_job_reprocess, fake_stixifier_processor, versioned_checkpoint
+):
+    post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
+    job = obstracts_job_reprocess
+    job.extra.update(
+        skip_extraction=False, reuse_markdown=True, resume_missing_stages=True
+    )
+    job.save(update_fields=["extra"])
+    file = models.File.objects.get(pk=post_id)
+    file.markdown_file.save("legacy.md", io.BytesIO(b"Saved article text"))
+    file.profile = job.profile
+    file.save(update_fields=["profile"])
+    file.set_txt2stix_data(fake_stixifier_processor.txt2stix_data)
+    if versioned_checkpoint:
+        file.repair_checkpoint = {"key": {"txt2stix_version": "old"}, "graph_published": True}
+        file.save(update_fields=["repair_checkpoint"])
+
+    with (
+        patch("obstracts.cjob.tasks.StixifyProcessor", return_value=fake_stixifier_processor),
+        patch("obstracts.cjob.helpers.graph_matches_saved_report", return_value=True) as verify,
+        patch("obstracts.server.models.File.create_embedding") as embed,
+    ):
+        process_post.si(job.id, post_id).delay()
+
+    embed.assert_called_once()
+    if versioned_checkpoint:
+        verify.assert_not_called()
+        fake_stixifier_processor.txt2stix.assert_called_once()
+        fake_stixifier_processor.upload_to_arango.assert_called_once()
+    else:
+        verify.assert_called_once_with(file, job.profile, "Saved article text")
+        fake_stixifier_processor.txt2stix.assert_not_called()
+        fake_stixifier_processor.upload_to_arango.assert_not_called()
+    job.refresh_from_db()
+    assert (job.failed_processes, job.processed_items) == (0, 1)
+
+
+@pytest.mark.django_db
+def test_repair_refreshes_stale_embedding_and_reuses_current_vector(feed_with_posts):
+    file = models.File.objects.get(pk="72e1ad04-8ce9-413d-b620-fe7c75dc0a39")
+    file.embedding = models.DocumentEmbedding.objects.create(
+        id=file.pk, text="previous extraction summary", embedding=[0.1] * 512
+    )
+    file.save(update_fields=["embedding"])
+
+    with patch("obstracts.classifier.tasks._openai_client") as openai:
+        create = openai.return_value.embeddings.create
+        create.return_value.data = [SimpleNamespace(embedding=[0.2] * 512)]
+        create.side_effect = RuntimeError("embedding unavailable")
+        with pytest.raises(RuntimeError, match="embedding unavailable"):
+            file.create_embedding(include_non_incident=True, refresh_if_stale=True)
+        file.refresh_from_db()
+        assert file.embedding.text == "previous extraction summary"
+
+        create.side_effect = None
+        file.create_embedding(include_non_incident=True, refresh_if_stale=True)
+        file.refresh_from_db()
+        assert file.embedding_matches_current_text()
+        assert file.embedding.embedding[0] == pytest.approx(0.2)
+
+        file.create_embedding(include_non_incident=True, refresh_if_stale=True)
+        assert create.call_count == 2

@@ -300,6 +300,7 @@ class File(models.Model):
     )
 
     txt2stix_data = models.JSONField(default=None, null=True)
+    repair_checkpoint = models.JSONField(default=None, null=True, editable=False)
     embedding = models.ForeignKey(DocumentEmbedding, on_delete=models.SET_NULL, null=True, related_name="file")
 
     class Meta:
@@ -381,17 +382,34 @@ class File(models.Model):
             )
         return results
 
-    def create_embedding(file, force=False, include_non_incident=False):
+    def embedding_text(file):
+        return create_embedding_text(file.post.title, file.summary, file.ai_incident_summary)
+
+    def embedding_matches_current_text(file):
+        return bool(file.embedding) and file.embedding.text == file.embedding_text()
+
+    def create_embedding(file, force=False, include_non_incident=False, *, refresh_if_stale=False):
         should_embed = file.ai_describes_incident or include_non_incident
-        if force or (file.embedding is None and should_embed):
+        needs_embedding = (
+            not file.embedding_matches_current_text()
+            if refresh_if_stale else file.embedding is None
+        )
+        if force or (needs_embedding and should_embed):
+            text = file.embedding_text()
             logging.info(f"creating embedding for post {file.post_id}")
-            file.embedding, _ = DocumentEmbedding.objects.get_or_create(
-                text=create_embedding_text(
-                    file.post.title, file.summary, file.ai_incident_summary
-                ),
-                id=file.pk,
-            )
-            compute_embedding_for_document(file.embedding)
+            if refresh_if_stale:
+                document, _ = DocumentEmbedding.objects.get_or_create(
+                    id=file.pk, defaults={"text": text}
+                )
+                if force or not document or document.text != text:
+                    document.text = text
+                    compute_embedding_for_document(document, update_text=True)
+                file.embedding = document
+            else:
+                file.embedding, _ = DocumentEmbedding.objects.get_or_create(
+                    text=text, id=file.pk
+                )
+                compute_embedding_for_document(file.embedding)
             logging.info(f"created embedding for post {file.post_id}")
             file.save(update_fields=["embedding"])
 

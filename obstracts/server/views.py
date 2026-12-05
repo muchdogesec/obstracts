@@ -284,6 +284,7 @@ class PlainMarkdownRenderer(renderers.BaseRenderer):
             * `profile_id`: a valid Profile ID that will be used to reprocess extractions. Note, this will only be used if `skip_extraction` is set to `false`.
             * `skip_extraction`: boolean. Setting to `false` will reprocess the document for new extractions. Setting to `true` will use the existing extractions data file, and simply regenerate the STIX objects (why `profile_id` is not used when this is set to `true`)
             * `reuse_markdown`: retries extraction from saved Markdown or stored HTML and skips PDF generation. Requires `skip_extraction=false`.
+            * `resume_missing_stages`: use stored content and skip completed processing stages for the requested profile. Requires `skip_extraction=false`.
             * `max_posts`: process at most this many oldest matching posts, up to 100. Defaults to 50 with `reuse_markdown=true`.
             * `only_hidden_posts` boolean. If set to `true` will only consider posts marked as hidden. Generally you want to set this to `true` when you want to process extractions for posts indexed by h4f, but failed before the extraction generation on a previous job (for this use case `skip_extraction` should be set to `false`). Set this to `false` if you want to reprocess posts marked hidden is true AND false.
             """
@@ -1109,6 +1110,8 @@ class PostOnlyView(h4f_views.PostOnlyView):
             * `skip_extraction`: boolean. Setting to `false` will reprocess the document for new extractions. Setting to `true` will use the existing extractions data file, and simply regenerate the STIX objects (why `profile_id` is not used when this is set to `true`)
 
             Set `reuse_markdown=true` with `skip_extraction=false` to retry extraction using saved Markdown, or stored full-text HTML when Markdown is unavailable. This does not regenerate a PDF.
+
+            Set `resume_missing_stages=true` with `skip_extraction=false` to reuse stored content and resume the earliest unfinished stage.
 
             As a guide, `skip_extractions=false` is more common and typically used when post content has been indexed, but extractions have not been processed for whatever reason (here the post will be marked as hidden) OR you want to change the profile ID used to perform the extractions
 
