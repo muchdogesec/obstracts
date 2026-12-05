@@ -444,7 +444,8 @@ def fake_stixifier_processor():
 
 
 @pytest.mark.django_db
-def test_process_post_job(obstracts_job, fake_stixifier_processor):
+@pytest.mark.parametrize("is_full_text", [False, True])
+def test_process_post_job(obstracts_job, fake_stixifier_processor, is_full_text):
     post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
     obstracts_job.processed_items = 12
     obstracts_job.failed_processes = 5
@@ -454,6 +455,7 @@ def test_process_post_job(obstracts_job, fake_stixifier_processor):
         h4f_models.Category.objects.get_or_create(name=x)[0]
         for x in ("cat1", "cat2", "dog1", "dog2")
     )
+    post.is_full_text = is_full_text
     post.save()
     with (
         patch("obstracts.cjob.tasks.StixifyProcessor") as mock_stixify_processor_cls,
@@ -512,7 +514,7 @@ def test_process_post_job(obstracts_job, fake_stixifier_processor):
             process_stream,
             obstracts_job.profile,
             job_id="72e1ad04-8ce9-413d-b620-fe7c75dc0a39+164716d9-85af-4a81-8f71-9168db3fadf0",
-            file2txt_mode="html_article",
+            file2txt_mode="html" if is_full_text else "html_article",
             report_id=post_id,
             base_url=file.post.link,
         )

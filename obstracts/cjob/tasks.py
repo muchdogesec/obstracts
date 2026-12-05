@@ -756,7 +756,8 @@ def process_post(
                 record_post_result(job_id, processed=1, claim=claim)
                 return job_id
 
-        mode = "html_article"
+        # History4feed already selected the article body when saving full text.
+        mode = "html" if post.is_full_text else "html_article"
         stream = io.BytesIO((post.description or "").encode())
         stream.name = f"post-{post_id}.html"
 
