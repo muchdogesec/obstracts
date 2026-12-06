@@ -552,7 +552,11 @@ def test_reprocess_posts__uses_pubdate_after(client, feed_with_posts, stixifier_
     assert data["profile_id"] == str(stixifier_profile.id)
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("repair_options", [{"reuse_markdown": True}, {"resume_missing_stages": True}])
+@pytest.mark.parametrize("repair_options", [
+    {"reuse_markdown": True},
+    {"resume_missing_stages": True},
+    {"reuse_markdown": True, "skip_pdf": True},
+])
 def test_retry_extractions_limits_feed_job_to_oldest_matching_posts(
     client, feed_with_posts, stixifier_profile, repair_options
 ):
@@ -573,4 +577,6 @@ def test_retry_extractions_limits_feed_job_to_oldest_matching_posts(
     assert response.status_code == 201, response.content
     job = models.Job.objects.get(pk=response.json()["id"])
     assert job.extra["reuse_markdown"] is True
+    if repair_options.get("skip_pdf"):
+        assert job.extra["skip_pdf"] is True
     assert job.processing_plan == [[str(expected.pk), None]]

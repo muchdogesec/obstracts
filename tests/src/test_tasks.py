@@ -1279,18 +1279,23 @@ def test_interrupted_extraction_keeps_published_report(
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("markdown_state", ["available", "missing", "no_stored_content"])
+@pytest.mark.parametrize("markdown_state", ["available", "missing", "no_stored_content", "html_only_skip_pdf"])
 def test_retry_extractions_uses_stored_content_only(
     obstracts_job_reprocess, fake_stixifier_processor, markdown_state
 ):
     post_id = "72e1ad04-8ce9-413d-b620-fe7c75dc0a39"
     job = obstracts_job_reprocess
-    job.extra.update(skip_extraction=False, reuse_markdown=True)
+    if markdown_state == "html_only_skip_pdf":
+        job.extra.update(skip_extraction=False, skip_pdf=True)
+    else:
+        job.extra.update(skip_extraction=False, reuse_markdown=True)
     job.profile.generate_pdf = True
     job.profile.save()
     job.save()
 
     file = models.File.objects.get(pk=post_id)
+    file.pdf_file = ""
+    file.save(update_fields=["pdf_file"])
     if markdown_state == "available":
         file.markdown_file.save("original.md", io.BytesIO(b"Original Markdown"))
     else:
