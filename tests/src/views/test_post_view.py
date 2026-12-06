@@ -939,7 +939,11 @@ def test_list_posts_does_not_include_topics_or_similar(client, posts_with_cluste
     )
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("repair_options", [{"reuse_markdown": True}, {"resume_missing_stages": True}])
+@pytest.mark.parametrize("repair_options", [
+    {"reuse_markdown": True},
+    {"resume_missing_stages": True},
+    {"skip_pdf": True},
+])
 def test_retry_extraction_is_in_post_job_history(client, feed_with_posts, stixifier_profile, repair_options):
     post = feed_with_posts.feed.posts.first()
     post.is_full_text = True
@@ -955,6 +959,8 @@ def test_retry_extraction_is_in_post_job_history(client, feed_with_posts, stixif
         content_type="application/json",
     )
     assert result.status_code == 201, result.content
+    if repair_options.get("skip_pdf"):
+        assert result.json()["extra"]["skip_pdf"] is True
     jobs = client.get(f"/api/v1/jobs/?post_id={post.id}")
     assert jobs.status_code == 200, jobs.content
     assert result.json()["id"] in {job["id"] for job in jobs.json()["jobs"]}

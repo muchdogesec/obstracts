@@ -192,6 +192,12 @@ class ReprocessSinglePostSerializer(serializers.Serializer):
         help_text="Use stored content and resume the earliest unfinished stage. Requires skip_extraction=false.",
     )
 
+    skip_pdf = serializers.BooleanField(
+        write_only=True,
+        required=False,
+        help_text="Keep existing PDFs and do not generate a missing PDF during reprocessing.",
+    )
+
     def validate(self, attrs):
         if attrs.get("resume_missing_stages"):
             if attrs["skip_extraction"] or attrs.get("reuse_markdown") is False:
